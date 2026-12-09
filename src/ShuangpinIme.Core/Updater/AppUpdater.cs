@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using ShuangpinIme.Core.Models;
 
@@ -15,7 +16,11 @@ public sealed record AppUpdateCheckResult(
     string? ErrorMessage = null);
 
 /// <summary>
-/// Checks GitHub (EasonMW/XiaoShuangIme) for software updates via jsDelivr CDN + raw GitHub fallback.
+/// Checks GitHub (EasonMW/XiaoShuangIme) for software updates.
+/// Priority:
+/// 1. GitHub Releases API (real-time, zero CDN cache delay)
+/// 2. raw.githubusercontent.com version.json with cache-busting timestamp
+/// 3. jsDelivr CDN fallback
 /// </summary>
 public static class AppUpdater
 {
@@ -23,19 +28,46 @@ public static class AppUpdater
     public const string RepoName = "XiaoShuangIme";
     public const string ReleasesUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
 
-    private static readonly string[] VersionUrls =
-    [
-        $"https://cdn.jsdelivr.net/gh/{RepoOwner}/{RepoName}@main/version.json",
-        $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/main/version.json"
-    ];
+    private const string ReleasesApiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
 
     public static async Task<AppUpdateCheckResult> CheckForUpdateAsync(string currentVersion, CancellationToken ct = default)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater/1.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater/1.6");
+        http.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
 
         string? lastErr = null;
-        foreach (var url in VersionUrls)
+
+        // 1. Real-time GitHub Releases API
+        try
+        {
+            string json = await http.GetStringAsync(ReleasesApiUrl, ct);
+            var rel = JsonSerializer.Deserialize(json, CoreJsonContext.Default.GitHubReleaseInfo);
+            if (rel is not null && !string.IsNullOrWhiteSpace(rel.TagName))
+            {
+                string ver = rel.TagName.TrimStart('v', 'V');
+                bool hasUpdate = CompareVersions(ver, currentVersion) > 0;
+                string notes = string.IsNullOrWhiteSpace(rel.Body) ? $"GitHub Release {rel.TagName}" : rel.Body.Trim();
+                if (notes.Length > 240) notes = notes[..240] + "...";
+                string pageUrl = !string.IsNullOrWhiteSpace(rel.HtmlUrl) ? rel.HtmlUrl : ReleasesUrl;
+                string dlUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{ver}/XiaoShuangIme_Setup_{ver}.exe";
+                return new AppUpdateCheckResult(true, hasUpdate, currentVersion, ver, notes, pageUrl, dlUrl);
+            }
+        }
+        catch (Exception ex)
+        {
+            lastErr = ex.Message;
+        }
+
+        // 2. Fallback: raw.githubusercontent.com (with cache-buster) -> jsDelivr
+        long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string[] fallbackUrls =
+        [
+            $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/main/version.json?t={ts}",
+            $"https://cdn.jsdelivr.net/gh/{RepoOwner}/{RepoName}@main/version.json"
+        ];
+
+        foreach (var url in fallbackUrls)
         {
             try
             {
@@ -43,12 +75,13 @@ public static class AppUpdater
                 var info = JsonSerializer.Deserialize(json, CoreJsonContext.Default.AppVersionInfo);
                 if (info is null || string.IsNullOrWhiteSpace(info.Version)) continue;
 
-                bool hasUpdate = CompareVersions(info.Version, currentVersion) > 0;
+                string ver = info.Version.TrimStart('v', 'V');
+                bool hasUpdate = CompareVersions(ver, currentVersion) > 0;
                 string dlUrl = !string.IsNullOrWhiteSpace(info.DownloadUrl)
                     ? info.DownloadUrl
-                    : $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{info.Version}/XiaoShuangIme_Setup_{info.Version}.exe";
+                    : $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{ver}/XiaoShuangIme_Setup_{ver}.exe";
 
-                return new AppUpdateCheckResult(true, hasUpdate, currentVersion, info.Version, info.Notes, ReleasesUrl, dlUrl);
+                return new AppUpdateCheckResult(true, hasUpdate, currentVersion, ver, info.Notes, ReleasesUrl, dlUrl);
             }
             catch (Exception ex)
             {

@@ -129,7 +129,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.6.0";
+    private const string CurrentAppVersion = "1.6.1";
 
     public ImeHostApp()
     {
@@ -701,17 +701,17 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     UpdateTrayTip();
                     if (!silent)
-                        MessageBoxW(_hudHwnd, $"{res.Message}\n新增词条：{added:N0}\n当前总词条：{_lexicon.TotalEntries:N0}", "词库更新完成", MB_OK | MB_ICONINFORMATION);
+                        ShowAppNotice("词库更新完成", $"{res.Message}\n新增词条：{added:N0}\n当前总词条：{_lexicon.TotalEntries:N0}", "知道了");
                 }
                 else if (!silent)
                 {
-                    MessageBoxW(_hudHwnd, $"词库更新失败：\n{res.Message}", "词库更新失败", MB_OK | MB_ICONERROR);
+                    ShowAppNotice("词库更新失败", res.Message, "知道了", isError: true);
                 }
             }
             catch (Exception ex)
             {
                 if (!silent)
-                    MessageBoxW(_hudHwnd, $"词库更新异常：\n{ex.Message}", "词库更新失败", MB_OK | MB_ICONERROR);
+                    ShowAppNotice("词库更新异常", ex.Message, "知道了", isError: true);
             }
             finally
             {
@@ -743,11 +743,11 @@ internal sealed unsafe class ImeHostApp : IDisposable
             int total = _lexicon.LoadDirectory(_dictsDir);
             UpdateTrayTip();
             _settingsWindow.RedrawIfVisible();
-            MessageBoxW(_hudHwnd, $"词库导入完成并已更新二进制高速缓存！\n当前总词条：{total:N0}", "导入成功", MB_OK | MB_ICONINFORMATION);
+            ShowAppNotice("导入成功", $"词库导入完成并已更新二进制高速缓存！\n当前总词条：{total:N0}", "知道了");
         }
         catch (Exception ex)
         {
-            MessageBoxW(_hudHwnd, $"词库导入失败：\n{ex.Message}", "导入失败", MB_OK | MB_ICONERROR);
+            ShowAppNotice("导入失败", $"词库导入失败：\n{ex.Message}", "知道了", isError: true);
         }
     }
 
@@ -1048,6 +1048,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 SyncHudVisibilityForTyping();
                 RedrawHud();
                 RefreshCandidateWindow();
+                _settingsWindow.RedrawIfVisible();
                 return 0;
 
             case WM_DESTROY:
@@ -1468,6 +1469,18 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _settingsWindow.RedrawIfVisible();
     }
 
+    private void ShowAppNotice(string title, string body, string primaryLabel = "确定", Action? onPrimary = null, string? secondaryLabel = null, bool isError = false)
+    {
+        if (_settingsWindow.IsVisible)
+        {
+            _settingsWindow.ShowModalDialog(title, body, primaryLabel, onPrimary, secondaryLabel, isError);
+            return;
+        }
+        uint flags = (secondaryLabel is not null ? 0x00000001u : MB_OK) | (isError ? MB_ICONERROR : MB_ICONINFORMATION);
+        int ans = MessageBoxW(_hudHwnd, body, title, flags);
+        if (ans == 1) onPrimary?.Invoke();
+    }
+
     public void CheckAppUpdateFromSettings()
     {
         if (_isCheckingUpdate) return;
@@ -1479,35 +1492,36 @@ internal sealed unsafe class ImeHostApp : IDisposable
             try
             {
                 var res = AppUpdater.CheckForUpdateAsync(CurrentAppVersion).GetAwaiter().GetResult();
+                _isCheckingUpdate = false;
+                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+
                 if (!res.Success)
                 {
-                    MessageBoxW(_hudHwnd, $"检查更新失败：\n{res.ErrorMessage}", "检查更新", MB_OK | MB_ICONERROR);
+                    ShowAppNotice("检查更新失败", $"无法连接到 GitHub 更新服务器：\n{res.ErrorMessage}", "知道了", isError: true);
                 }
                 else if (res.HasUpdate)
                 {
-                    int answer = MessageBoxW(
-                        _hudHwnd,
-                        $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）\n\n更新说明：\n{res.Notes}\n\n点击「确定」打开 GitHub Release 下载页。",
-                        "发现新版本 - 小双输入法",
-                        0x00000001 | MB_ICONINFORMATION); // MB_OKCANCEL
-                    if (answer == 1) // IDOK
-                    {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    ShowAppNotice(
+                        $"发现新版本 v{res.LatestVersion}",
+                        $"当前版本：v{res.CurrentVersion}\n最新版本：v{res.LatestVersion}\n\n{res.Notes}",
+                        "前往下载",
+                        () => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                         {
                             FileName = res.ReleasePageUrl,
                             UseShellExecute = true
-                        });
-                    }
+                        }),
+                        "暂不更新");
                 }
                 else
                 {
-                    MessageBoxW(_hudHwnd, $"当前已是最新版本（v{res.CurrentVersion}）。", "检查更新", MB_OK | MB_ICONINFORMATION);
+                    ShowAppNotice("已是最新版本", $"当前小双输入法 v{res.CurrentVersion} 已是 GitHub 最新版本。", "知道了");
                 }
             }
-            finally
+            catch (Exception ex)
             {
                 _isCheckingUpdate = false;
                 PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                ShowAppNotice("检查更新异常", ex.Message, "知道了", isError: true);
             }
         });
     }

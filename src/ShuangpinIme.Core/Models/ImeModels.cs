@@ -233,6 +233,18 @@ public sealed class AppVersionInfo
     public string? DownloadUrl { get; set; }
 }
 
+public sealed class GitHubReleaseInfo
+{
+    [JsonPropertyName("tag_name")]
+    public string TagName { get; set; } = "";
+
+    [JsonPropertyName("body")]
+    public string Body { get; set; } = "";
+
+    [JsonPropertyName("html_url")]
+    public string HtmlUrl { get; set; } = "";
+}
+
 [JsonSourceGenerationOptions(
     WriteIndented = true,
     PropertyNameCaseInsensitive = true,
@@ -243,6 +255,7 @@ public sealed class AppVersionInfo
 [JsonSerializable(typeof(ImeViewState))]
 [JsonSerializable(typeof(UserDictFile))]
 [JsonSerializable(typeof(AppVersionInfo))]
+[JsonSerializable(typeof(GitHubReleaseInfo))]
 public partial class CoreJsonContext : JsonSerializerContext
 {
 }

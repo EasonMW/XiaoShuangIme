@@ -33,7 +33,9 @@ internal enum SettingsAction
     ToggleFullWidth,
     ToggleTraditional,
     CheckAppUpdate,
-    ResetTypingStats
+    ResetTypingStats,
+    DialogPrimary,
+    DialogDismiss
 }
 
 internal readonly struct SettingsHit
@@ -75,6 +77,16 @@ internal sealed unsafe class SettingsWindow : IDisposable
     private bool _dragging;
     private int _dragOffX;
     private int _dragOffY;
+
+    // In-app dark-Fluent modal dialog state (renders on top of Settings window, zero ugly Win32 MessageBox!)
+    private string? _dialogTitle;
+    private string? _dialogBody;
+    private string? _dialogPrimaryLabel;
+    private string? _dialogSecondaryLabel;
+    private Action? _dialogPrimaryAction;
+    private bool _dialogIsError;
+
+    public bool IsVisible => _hwnd != 0 && _isVisible;
 
     private static readonly string[] TabNames = ["输入方案", "键盘与外观", "打字评分", "词库与更新", "系统与常规"];
     private static readonly (InputMode Mode, string Title, string Sub)[] ModeCards =
@@ -154,6 +166,26 @@ internal sealed unsafe class SettingsWindow : IDisposable
             SetForegroundWindow(_hwnd);
         }
 
+        Redraw();
+    }
+
+    public void ShowModalDialog(string title, string body, string primaryLabel = "确定", Action? onPrimary = null, string? secondaryLabel = null, bool isError = false)
+    {
+        _dialogTitle = title;
+        _dialogBody = body;
+        _dialogPrimaryLabel = primaryLabel;
+        _dialogSecondaryLabel = secondaryLabel;
+        _dialogPrimaryAction = onPrimary;
+        _dialogIsError = isError;
+        if (!_isVisible) Show();
+        else Redraw();
+    }
+
+    public void DismissDialog()
+    {
+        _dialogTitle = null;
+        _dialogBody = null;
+        _dialogPrimaryAction = null;
         Redraw();
     }
 
@@ -260,7 +292,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
             DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, "v1.6.0 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, "v1.6.1 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;
@@ -297,6 +329,10 @@ internal sealed unsafe class SettingsWindow : IDisposable
             else if (_activeTab == 2) DrawStatsTab(g, cx, cy, cw, s, fBrand, fSection, fItemBold, fItem, fSub, fStat);
             else if (_activeTab == 3) DrawLexiconTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub, fStat);
             else DrawSystemTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
+
+            // Render in-app dark-Fluent modal overlay on top if active
+            if (_dialogTitle is not null)
+                DrawModalOverlay(g, w, h, s, fSection, fItemBold, fItem);
         }
         finally
         {
@@ -577,6 +613,59 @@ internal sealed unsafe class SettingsWindow : IDisposable
         DrawText(g, label, fSub, Argb(190, 180, 195, 215), new RectF(x, y + 46f * s, w, 20f * s), StringAlignmentCenter, StringAlignmentCenter);
     }
 
+    private void DrawModalOverlay(nint g, int w, int h, float s, nint fSec, nint fBold, nint fNorm)
+    {
+        // Intercept all clicks while modal is open
+        _hits.Clear();
+
+        // Dimmed backdrop
+        FillRoundedRect(g, Argb(175, 8, 11, 18), 0, 0, w, h, 0);
+
+        float mw = 420f * s;
+        float mh = 220f * s;
+        float mx = (w - mw) / 2f;
+        float my = (h - mh) / 2f;
+
+        FillRoundedRect(g, Argb(255, 26, 33, 49), mx, my, mw, mh, 14f * s);
+        uint borderCol = _dialogIsError ? Argb(255, 239, 68, 68) : Argb(255, 59, 130, 246);
+        DrawRoundedRect(g, borderCol, 1.4f * s, mx, my, mw, mh, 14f * s);
+
+        // Title bar
+        DrawText(g, _dialogTitle ?? "", fSec, Argb(255, 248, 250, 252),
+            new RectF(mx + 22f * s, my + 18f * s, mw - 44f * s, 26f * s), StringAlignmentNear, StringAlignmentCenter);
+
+        // Body text (multi-line wrapped)
+        if (!string.IsNullOrEmpty(_dialogBody))
+        {
+            GdipCreateSolidFill(Argb(255, 203, 213, 225), out nint brush);
+            GdipCreateStringFormat(0, 0, out nint fmt); // allow wrap
+            GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+            GdipSetStringFormatLineAlign(fmt, StringAlignmentNear);
+            var bodyRect = new RectF(mx + 22f * s, my + 54f * s, mw - 44f * s, mh - 114f * s);
+            GdipDrawString(g, _dialogBody, _dialogBody.Length, fNorm, bodyRect, fmt, brush);
+            GdipDeleteStringFormat(fmt);
+            GdipDeleteBrush(brush);
+        }
+
+        // Bottom buttons
+        float btnH = 34f * s;
+        float btnY = my + mh - btnH - 18f * s;
+        float pW = 128f * s;
+        var pRect = new RectF(mx + mw - pW - 22f * s, btnY, pW, btnH);
+        FillRoundedRect(g, _dialogIsError ? Argb(255, 220, 38, 38) : Argb(255, 37, 99, 235), pRect.X, pRect.Y, pRect.Width, pRect.Height, 8f * s);
+        DrawText(g, _dialogPrimaryLabel ?? "确定", fBold, Argb(255, 255, 255, 255), pRect, StringAlignmentCenter, StringAlignmentCenter);
+        _hits.Add(new SettingsHit(pRect, SettingsAction.DialogPrimary));
+
+        if (!string.IsNullOrEmpty(_dialogSecondaryLabel))
+        {
+            float sW = 92f * s;
+            var sRect = new RectF(pRect.X - sW - 10f * s, btnY, sW, btnH);
+            FillRoundedRect(g, Argb(255, 42, 51, 72), sRect.X, sRect.Y, sRect.Width, sRect.Height, 8f * s);
+            DrawText(g, _dialogSecondaryLabel, fNorm, Argb(255, 215, 226, 244), sRect, StringAlignmentCenter, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(sRect, SettingsAction.DialogDismiss));
+        }
+    }
+
     private void DrawActionButton(nint g, float x, float y, float w, float h, float s, string text, bool primary, SettingsAction action, nint font)
     {
         var r = new RectF(x, y, w, h);
@@ -634,7 +723,12 @@ internal sealed unsafe class SettingsWindow : IDisposable
                 }
                 break;
             case WM_KEYDOWN:
-                if ((int)wParam == VK_ESCAPE) { Hide(); return 0; }
+                if ((int)wParam == VK_ESCAPE)
+                {
+                    if (_dialogTitle is not null) DismissDialog();
+                    else Hide();
+                    return 0;
+                }
                 break;
             case 0x0010: // WM_CLOSE -> hide instead of destroy so re-opening is instant
                 Hide();
@@ -675,6 +769,16 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleTraditional: _host.ToggleTraditionalFromSettings(); break;
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
             case SettingsAction.ResetTypingStats: _host.ResetTypingStatsFromSettings(); break;
+            case SettingsAction.DialogPrimary:
+            {
+                var act = _dialogPrimaryAction;
+                DismissDialog();
+                act?.Invoke();
+                return;
+            }
+            case SettingsAction.DialogDismiss:
+                DismissDialog();
+                return;
         }
         Redraw();
     }
