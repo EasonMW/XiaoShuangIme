@@ -292,7 +292,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
             DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, "v1.6.1 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, "v1.6.2 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;

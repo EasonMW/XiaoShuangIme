@@ -123,13 +123,15 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private int _dragOffsetY;
     private int _hudX;
     private int _hudY;
+    private int _candX;
+    private int _candY;
     private uint _dpi = 96;
 
     // Track solo Left-Shift tap for CN/EN switching
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.6.1";
+    private const string CurrentAppVersion = "1.6.2";
 
     public ImeHostApp()
     {
@@ -429,15 +431,22 @@ internal sealed unsafe class ImeHostApp : IDisposable
         float scale = _dpi / 96f;
         bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
         var (w, h) = _candRenderer.Measure(state, scale, showShape);
-        var (cx, cy) = GetCandidateAnchorPosition(w, h);
 
+        // Lock anchor position while candidate window stays open so clicking ◀/▶ never jumps/chases the mouse!
         if (!_candVisible)
         {
+            (_candX, _candY) = GetCandidateAnchorPosition(w, h);
             ShowWindow(_candHwnd, SW_SHOWNOACTIVATE);
             _candVisible = true;
         }
+        else
+        {
+            int screenW = GetSystemMetrics(SM_CXSCREEN);
+            if (_candX + w > screenW - 8)
+                _candX = Math.Max(8, screenW - w - 8);
+        }
 
-        _candRenderer.RenderToLayeredWindow(_candHwnd, cx, cy, scale, state, showShape);
+        _candRenderer.RenderToLayeredWindow(_candHwnd, _candX, _candY, scale, state, showShape);
     }
 
     private (int x, int y) GetCandidateAnchorPosition(int candW, int candH)
