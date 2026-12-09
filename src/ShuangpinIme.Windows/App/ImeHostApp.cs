@@ -5,6 +5,7 @@ using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Core.Schemes;
+using ShuangpinIme.Core.Updater;
 using ShuangpinIme.Windows.Native;
 using ShuangpinIme.Windows.Rendering;
 using static ShuangpinIme.Windows.Native.Win32;
@@ -93,6 +94,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public int WubiWordCount => _lexicon.WubiEntries;
     public int UserLearnedCount => _lexicon.UserLearnedCount;
     public bool IsUpdatingDict => _isUpdatingDict;
+    public bool IsCheckingUpdate => _isCheckingUpdate;
     public nint LargeIconHandle => _hIconLarge;
     public nint SmallIconHandle => _hIconSmall;
 
@@ -118,6 +120,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
     // Track solo Left-Shift tap for CN/EN switching
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
+    private bool _isCheckingUpdate;
+    private const string CurrentAppVersion = "1.4.0";
 
     public ImeHostApp()
     {
@@ -1286,6 +1290,50 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
     public void ShowExportRuleFromSettings() => ShowExportTemplateDialog();
     public void ToggleImeEnabledFromSettings() { _config.ImeEnabled = !_config.ImeEnabled; _engine.Clear(); UpdateTrayTip(); SaveConfig(); RedrawHud(); RefreshCandidateWindow(); }
+
+    public void CheckAppUpdateFromSettings()
+    {
+        if (_isCheckingUpdate) return;
+        _isCheckingUpdate = true;
+        _settingsWindow.RedrawIfVisible();
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var res = AppUpdater.CheckForUpdateAsync(CurrentAppVersion).GetAwaiter().GetResult();
+                if (!res.Success)
+                {
+                    MessageBoxW(_hudHwnd, $"检查更新失败：\n{res.ErrorMessage}", "检查更新", MB_OK | MB_ICONERROR);
+                }
+                else if (res.HasUpdate)
+                {
+                    int answer = MessageBoxW(
+                        _hudHwnd,
+                        $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）\n\n更新说明：\n{res.Notes}\n\n点击「确定」打开 GitHub Release 下载页。",
+                        "发现新版本 - 小双输入法",
+                        0x00000001 | MB_ICONINFORMATION); // MB_OKCANCEL
+                    if (answer == 1) // IDOK
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = res.ReleasePageUrl,
+                            UseShellExecute = true
+                        });
+                    }
+                }
+                else
+                {
+                    MessageBoxW(_hudHwnd, $"当前已是最新版本（v{res.CurrentVersion}）。", "检查更新", MB_OK | MB_ICONINFORMATION);
+                }
+            }
+            finally
+            {
+                _isCheckingUpdate = false;
+                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            }
+        });
+    }
 
     public void Dispose()
     {

@@ -209,6 +209,21 @@ public sealed class AppConfig
     public bool AutoStartInitialized { get; set; } = false;
 }
 
+public sealed class AppVersionInfo
+{
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = "";
+
+    [JsonPropertyName("releaseDate")]
+    public string ReleaseDate { get; set; } = "";
+
+    [JsonPropertyName("notes")]
+    public string Notes { get; set; } = "";
+
+    [JsonPropertyName("downloadUrl")]
+    public string? DownloadUrl { get; set; }
+}
+
 [JsonSourceGenerationOptions(
     WriteIndented = true,
     PropertyNameCaseInsensitive = true,
@@ -218,6 +233,7 @@ public sealed class AppConfig
 [JsonSerializable(typeof(AppConfig))]
 [JsonSerializable(typeof(ImeViewState))]
 [JsonSerializable(typeof(UserDictFile))]
+[JsonSerializable(typeof(AppVersionInfo))]
 public partial class CoreJsonContext : JsonSerializerContext
 {
 }

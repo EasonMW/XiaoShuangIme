@@ -28,7 +28,8 @@ internal enum SettingsAction
     ImportRule,
     ExportRule,
     ToggleAutoStart,
-    ToggleImeEnabled
+    ToggleImeEnabled,
+    CheckAppUpdate
 }
 
 internal readonly struct SettingsHit
@@ -450,11 +451,14 @@ internal sealed unsafe class SettingsWindow : IDisposable
         y = DrawToggleRow(g, x, y, w, s, "开机自动启动小双输入法", "登录 Windows 时自动在通知栏静默启动", IsAutoStartEnabled(), SettingsAction.ToggleAutoStart, fBold, fSub);
         y = DrawToggleRow(g, x, y, w, s, "启用全局中文输入法", "关闭后仅作为双拼键盘提示工具使用", _host.Config.ImeEnabled, SettingsAction.ToggleImeEnabled, fBold, fSub);
 
-        y += 16f * s;
-        DrawText(g, "快捷键速查", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
-        y += 32f * s;
+        y += 6f * s;
+        DrawActionButton(g, x, y, 220f * s, 36f * s, s, _host.IsCheckingUpdate ? "正在检查 GitHub 更新..." : "检查软件更新 (GitHub)", true, SettingsAction.CheckAppUpdate, fBold);
+        y += 48f * s;
 
-        var card = new RectF(x, y, w, 170f * s);
+        DrawText(g, "快捷键速查", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 28f * s;
+
+        var card = new RectF(x, y, w, 158f * s);
         FillRoundedRect(g, Argb(220, 28, 34, 49), card.X, card.Y, card.Width, card.Height, 12f * s);
         DrawRoundedRect(g, Argb(70, 100, 120, 155), 1f * s, card.X, card.Y, card.Width, card.Height, 12f * s);
 
@@ -597,6 +601,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ExportRule: _host.ShowExportRuleFromSettings(); break;
             case SettingsAction.ToggleAutoStart: SetAutoStartEnabled(!IsAutoStartEnabled()); break;
             case SettingsAction.ToggleImeEnabled: _host.ToggleImeEnabledFromSettings(); break;
+            case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
         }
         Redraw();
     }
