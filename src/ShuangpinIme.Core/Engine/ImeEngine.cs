@@ -11,6 +11,8 @@ public sealed class ImeEngine
     public InputMode InputMode { get; set; } = InputMode.HybridShuangpinAndQuanpin;
     public int PageSize { get; set; } = 5;
     public bool IsChineseMode { get; set; } = true;
+    public bool TraditionalChinese { get; set; } = false;
+    public Func<string, string>? TraditionalConverter { get; set; }
 
     private string _rawInput = "";
     private string? _lastCommittedWord;
@@ -163,7 +165,14 @@ public sealed class ImeEngine
             RebuildCandidates();
         }
 
-        return committed;
+        return ApplyOutputTransform(committed);
+    }
+
+    private string ApplyOutputTransform(string text)
+    {
+        if (TraditionalChinese && TraditionalConverter is not null && !string.IsNullOrEmpty(text))
+            return TraditionalConverter(text);
+        return text;
     }
 
     private void TriggerAssociation(string committedWord)
@@ -190,7 +199,24 @@ public sealed class ImeEngine
         int start = _pageIndex * PageSize;
         if (start >= _allCandidates.Count) return [];
         int take = Math.Min(PageSize, _allCandidates.Count - start);
-        return _allCandidates.GetRange(start, take);
+        var slice = _allCandidates.GetRange(start, take);
+        if (!TraditionalChinese || TraditionalConverter is null)
+            return slice;
+
+        var converted = new List<CandidateItem>(slice.Count);
+        foreach (var c in slice)
+        {
+            converted.Add(new CandidateItem
+            {
+                Text = TraditionalConverter(c.Text),
+                PinyinDisplay = c.PinyinDisplay,
+                ShapeCode = c.ShapeCode,
+                SourceTag = c.SourceTag,
+                Score = c.Score,
+                ConsumedLength = c.ConsumedLength
+            });
+        }
+        return converted;
     }
 
     public ImeViewState GetViewState() => new()

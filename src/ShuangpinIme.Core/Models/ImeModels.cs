@@ -207,6 +207,15 @@ public sealed class AppConfig
 
     [JsonPropertyName("autoStartInitialized")]
     public bool AutoStartInitialized { get; set; } = false;
+
+    [JsonPropertyName("chinesePunctuation")]
+    public bool ChinesePunctuation { get; set; } = true;
+
+    [JsonPropertyName("fullWidthMode")]
+    public bool FullWidthMode { get; set; } = false;
+
+    [JsonPropertyName("traditionalChinese")]
+    public bool TraditionalChinese { get; set; } = false;
 }
 
 public sealed class AppVersionInfo

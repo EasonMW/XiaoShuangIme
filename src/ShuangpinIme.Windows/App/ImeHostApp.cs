@@ -5,6 +5,7 @@ using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Core.Schemes;
+using ShuangpinIme.Core.Text;
 using ShuangpinIme.Core.Updater;
 using ShuangpinIme.Windows.Native;
 using ShuangpinIme.Windows.Rendering;
@@ -21,6 +22,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private const int HotkeyToggleHud = 1;
     private const int HotkeyToggleClickThrough = 2;
     private const int HotkeyToggleImeCn = 3;
+    private const int HotkeyTogglePunctuation = 4;
+    private const int HotkeyToggleFullWidth = 5;
+    private const int HotkeyToggleTraditional = 6;
 
     private const uint WM_REFRESH_UI = WM_APP + 2;
     private const nuint TimerAutoHideHud = 101;
@@ -84,6 +88,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private readonly KeyboardRenderer _hudRenderer;
     private readonly CandidateRenderer _candRenderer;
     private readonly SettingsWindow _settingsWindow;
+    private readonly TextTransform _textTransform = new();
     private readonly HashSet<string> _pressedKeys = new(StringComparer.OrdinalIgnoreCase);
 
     public AppConfig Config => _config;
@@ -121,7 +126,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.4.0";
+    private const string CurrentAppVersion = "1.5.0";
 
     public ImeHostApp()
     {
@@ -150,7 +155,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
         {
             InputMode = _config.InputMode,
             PageSize = Math.Clamp(_config.PageSize, 5, 9),
-            IsChineseMode = true
+            IsChineseMode = true,
+            TraditionalChinese = _config.TraditionalChinese,
+            TraditionalConverter = ToTraditionalChinese
         };
 
         _hudRenderer = new KeyboardRenderer();
@@ -325,7 +332,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     InputMode.WubiAndPinyin => "五+拼",
                     _ => "中文"
                 });
-        return $"小双输入法 [{mode}] - {_engine.ActiveScheme.Name} (词条:{_lexicon.TotalEntries + _lexicon.WubiEntries:N0})";
+        string flags = (_config.TraditionalChinese ? "·繁" : "·简")
+                     + (_config.FullWidthMode ? "·全角" : "")
+                     + (_config.ChinesePunctuation ? "" : "·英标");
+        return $"小双输入法 [{mode}{flags}] - {_engine.ActiveScheme.Name}";
     }
 
     private static void WriteTip(NOTIFYICONDATAW* nid, string text)
@@ -348,6 +358,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
         RegisterHotKey(_hudHwnd, HotkeyToggleHud, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
         RegisterHotKey(_hudHwnd, HotkeyToggleClickThrough, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'T');
         RegisterHotKey(_hudHwnd, HotkeyToggleImeCn, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+        RegisterHotKey(_hudHwnd, HotkeyTogglePunctuation, MOD_CONTROL | MOD_NOREPEAT, VK_OEM_PERIOD);
+        RegisterHotKey(_hudHwnd, HotkeyToggleFullWidth, MOD_SHIFT | MOD_NOREPEAT, VK_SPACE);
+        RegisterHotKey(_hudHwnd, HotkeyToggleTraditional, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'F');
     }
 
     private void UnregisterGlobalHotkeys()
@@ -355,6 +368,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
         UnregisterHotKey(_hudHwnd, HotkeyToggleHud);
         UnregisterHotKey(_hudHwnd, HotkeyToggleClickThrough);
         UnregisterHotKey(_hudHwnd, HotkeyToggleImeCn);
+        UnregisterHotKey(_hudHwnd, HotkeyTogglePunctuation);
+        UnregisterHotKey(_hudHwnd, HotkeyToggleFullWidth);
+        UnregisterHotKey(_hudHwnd, HotkeyToggleTraditional);
     }
 
     private void InstallKeyboardHook()
@@ -992,6 +1008,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 if (id == HotkeyToggleHud) ToggleHudVisible();
                 else if (id == HotkeyToggleClickThrough) ToggleClickThrough();
                 else if (id == HotkeyToggleImeCn) ToggleImeChinese();
+                else if (id == HotkeyTogglePunctuation) ToggleChinesePunctuationFromSettings();
+                else if (id == HotkeyToggleFullWidth) ToggleFullWidthFromSettings();
+                else if (id == HotkeyToggleTraditional) ToggleTraditionalFromSettings();
                 return 0;
             }
 
@@ -1215,7 +1234,64 @@ internal sealed unsafe class ImeHostApp : IDisposable
             }
         }
 
+        // When NOT composing: handle Chinese punctuation & Full-Width mode
+        if (!_engine.HasActiveComposition && !viewState.IsAssociationMode)
+        {
+            char? ascii = TryMapVkToAscii(kb.vkCode, shiftDown);
+            if (ascii.HasValue)
+            {
+                if (_config.ChinesePunctuation)
+                {
+                    string? cnPunct = _textTransform.MapChinesePunctuation(ascii.Value);
+                    if (cnPunct is not null)
+                    {
+                        SendUnicodeText(cnPunct);
+                        return 1;
+                    }
+                }
+
+                if (_config.FullWidthMode && (ascii.Value == ' ' || (ascii.Value >= 0x21 && ascii.Value <= 0x7E)))
+                {
+                    SendUnicodeText(TextTransform.ToFullWidth(ascii.Value.ToString()));
+                    return 1;
+                }
+            }
+        }
+
         return CallNextHookEx(_hHook, nCode, wParam, lParam);
+    }
+
+    private static char? TryMapVkToAscii(uint vkCode, bool shift)
+    {
+        if (vkCode >= '0' && vkCode <= '9')
+        {
+            if (!shift) return (char)vkCode;
+            return (vkCode - '0') switch
+            {
+                1 => '!', 2 => '@', 3 => '#', 4 => '$', 5 => '%',
+                6 => '^', 7 => '&', 8 => '*', 9 => '(', 0 => ')',
+                _ => null
+            };
+        }
+        if (vkCode >= 'A' && vkCode <= 'Z' && shift)
+            return (char)vkCode;
+
+        return (int)vkCode switch
+        {
+            VK_SPACE when !shift => ' ',
+            VK_OEM_1 => shift ? ':' : ';',
+            VK_OEM_PLUS => shift ? '+' : '=',
+            VK_OEM_COMMA => shift ? '<' : ',',
+            VK_OEM_MINUS => shift ? '_' : '-',
+            VK_OEM_PERIOD => shift ? '>' : '.',
+            VK_OEM_2 => shift ? '?' : '/',
+            VK_OEM_3 => shift ? '~' : '`',
+            VK_OEM_4 => shift ? '{' : '[',
+            VK_OEM_5 => shift ? '|' : '\\',
+            VK_OEM_6 => shift ? '}' : ']',
+            VK_OEM_7 => shift ? '"' : '\'',
+            _ => null
+        };
     }
 
     private static string? VkToHudKeyLabel(uint vkCode)
@@ -1290,6 +1366,33 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
     public void ShowExportRuleFromSettings() => ShowExportTemplateDialog();
     public void ToggleImeEnabledFromSettings() { _config.ImeEnabled = !_config.ImeEnabled; _engine.Clear(); UpdateTrayTip(); SaveConfig(); RedrawHud(); RefreshCandidateWindow(); }
+
+    public void ToggleChinesePunctuationFromSettings()
+    {
+        _config.ChinesePunctuation = !_config.ChinesePunctuation;
+        _textTransform.ResetQuotes();
+        UpdateTrayTip();
+        SaveConfig();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void ToggleFullWidthFromSettings()
+    {
+        _config.FullWidthMode = !_config.FullWidthMode;
+        UpdateTrayTip();
+        SaveConfig();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    public void ToggleTraditionalFromSettings()
+    {
+        _config.TraditionalChinese = !_config.TraditionalChinese;
+        _engine.TraditionalChinese = _config.TraditionalChinese;
+        UpdateTrayTip();
+        SaveConfig();
+        RefreshCandidateWindow();
+        _settingsWindow.RedrawIfVisible();
+    }
 
     public void CheckAppUpdateFromSettings()
     {

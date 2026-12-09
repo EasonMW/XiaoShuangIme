@@ -166,6 +166,17 @@ if (Directory.Exists(dictsDir))
     bigEng.ActiveScheme = xiaohe;
     TypeAndCheck(bigEng, "vsg", "中国", "纯双拼奇数键补全：vsg -> 中国");
     TypeAndCheck(bigEng, "womfjbt", "我们今天", "纯双拼奇数键整句补全：womfjbt -> 我们今天");
+
+    // Test Chinese punctuation, alternating quotes, full-width, and Traditional hook
+    var tt = new ShuangpinIme.Core.Text.TextTransform();
+    Assert(tt.MapChinesePunctuation(',') == "，" && tt.MapChinesePunctuation('.') == "。" && tt.MapChinesePunctuation('?') == "？", "中文标点映射");
+    Assert(tt.MapChinesePunctuation('"') == "“" && tt.MapChinesePunctuation('"') == "”", "成对中文引号自动交替");
+    Assert(ShuangpinIme.Core.Text.TextTransform.ToFullWidth("ABC123 ") == "ＡＢＣ１２３\u3000", "半角转全角");
+
+    bigEng.TraditionalConverter = s => s.Replace("国", "國");
+    bigEng.TraditionalChinese = true;
+    TypeAndCheck(bigEng, "vsgo", "中國", "繁体输出转换钩子：vsgo -> 中國");
+    bigEng.TraditionalChinese = false;
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

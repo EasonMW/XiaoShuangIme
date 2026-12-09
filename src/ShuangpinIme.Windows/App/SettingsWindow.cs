@@ -29,6 +29,9 @@ internal enum SettingsAction
     ExportRule,
     ToggleAutoStart,
     ToggleImeEnabled,
+    ToggleChinesePunctuation,
+    ToggleFullWidth,
+    ToggleTraditional,
     CheckAppUpdate
 }
 
@@ -256,7 +259,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
             DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, "v1.4.0 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, "v1.5.0 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;
@@ -451,29 +454,37 @@ internal sealed unsafe class SettingsWindow : IDisposable
         y = DrawToggleRow(g, x, y, w, s, "开机自动启动小双输入法", "登录 Windows 时自动在通知栏静默启动", IsAutoStartEnabled(), SettingsAction.ToggleAutoStart, fBold, fSub);
         y = DrawToggleRow(g, x, y, w, s, "启用全局中文输入法", "关闭后仅作为双拼键盘提示工具使用", _host.Config.ImeEnabled, SettingsAction.ToggleImeEnabled, fBold, fSub);
 
-        y += 6f * s;
-        DrawActionButton(g, x, y, 220f * s, 36f * s, s, _host.IsCheckingUpdate ? "正在检查 GitHub 更新..." : "检查软件更新 (GitHub)", true, SettingsAction.CheckAppUpdate, fBold);
-        y += 48f * s;
+        // 3 compact chips: 中文标点 / 全角字符 / 繁体输出
+        float cGap = 8f * s;
+        float cW = (w - cGap * 2) / 3f;
+        float cH = 38f * s;
+        DrawMiniSwitchChip(g, x, y, cW, cH, s, "中文标点", _host.Config.ChinesePunctuation, SettingsAction.ToggleChinesePunctuation, fNorm, true);
+        DrawMiniSwitchChip(g, x + cW + cGap, y, cW, cH, s, "全角字符", _host.Config.FullWidthMode, SettingsAction.ToggleFullWidth, fNorm, true);
+        DrawMiniSwitchChip(g, x + (cW + cGap) * 2, y, cW, cH, s, "繁体输出", _host.Config.TraditionalChinese, SettingsAction.ToggleTraditional, fNorm, true);
+        y += cH + 10f * s;
 
-        DrawText(g, "快捷键速查", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
-        y += 28f * s;
+        DrawActionButton(g, x, y, 220f * s, 34f * s, s, _host.IsCheckingUpdate ? "正在检查 GitHub 更新..." : "检查软件更新 (GitHub)", true, SettingsAction.CheckAppUpdate, fBold);
+        y += 44f * s;
 
-        var card = new RectF(x, y, w, 158f * s);
+        DrawText(g, "快捷键速查", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 22f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 26f * s;
+
+        var card = new RectF(x, y, w, 152f * s);
         FillRoundedRect(g, Argb(220, 28, 34, 49), card.X, card.Y, card.Width, card.Height, 12f * s);
         DrawRoundedRect(g, Argb(70, 100, 120, 155), 1f * s, card.X, card.Y, card.Width, card.Height, 12f * s);
 
         string[] shortcuts =
         [
-            "左 Shift 单击 / Ctrl+Alt+Space  →  快速切换 中 / 英",
-            "Space / 数字 1-9  →  上屏候选词；Enter  →  上屏原文",
-            "[ / ]  或  - / =  或  , / .  →  候选词上一页 / 下一页",
-            "Ctrl + Alt + P  →  手动显示 / 隐藏键盘提示悬浮窗",
-            "Ctrl + Alt + T  →  切换键盘提示鼠标穿透"
+            "左 Shift 单击 / Ctrl+Alt+Space  →  切换 中 / 英",
+            "Ctrl + .  →  中/英标点   |   Shift + Space  →  半/全角",
+            "Ctrl + Shift + F  →  简/繁切换   |   [ / ]  →  候选翻页",
+            "Space / 1-9  →  上屏候选   |   Enter  →  上屏原文",
+            "Ctrl + Alt + P  →  键盘提示   |   Ctrl + Alt + T  →  鼠标穿透"
         ];
         for (int i = 0; i < shortcuts.Length; i++)
         {
             DrawText(g, shortcuts[i], fNorm, Argb(230, 210, 222, 240),
-                new RectF(card.X + 16f * s, card.Y + 12f * s + i * 30f * s, card.Width - 32f * s, 26f * s),
+                new RectF(card.X + 14f * s, card.Y + 10f * s + i * 27f * s, card.Width - 28f * s, 24f * s),
                 StringAlignmentNear, StringAlignmentCenter);
         }
     }
@@ -601,6 +612,9 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ExportRule: _host.ShowExportRuleFromSettings(); break;
             case SettingsAction.ToggleAutoStart: SetAutoStartEnabled(!IsAutoStartEnabled()); break;
             case SettingsAction.ToggleImeEnabled: _host.ToggleImeEnabledFromSettings(); break;
+            case SettingsAction.ToggleChinesePunctuation: _host.ToggleChinesePunctuationFromSettings(); break;
+            case SettingsAction.ToggleFullWidth: _host.ToggleFullWidthFromSettings(); break;
+            case SettingsAction.ToggleTraditional: _host.ToggleTraditionalFromSettings(); break;
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
         }
         Redraw();

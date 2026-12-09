@@ -89,6 +89,7 @@ internal static unsafe partial class Win32
 
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
     public const uint MOD_NOREPEAT = 0x4000;
 
     public const uint OFN_FILEMUSTEXIST = 0x00001000;
@@ -126,13 +127,17 @@ internal static unsafe partial class Win32
     public const int VK_RWIN = 0x5C;
     public const int VK_LSHIFT = 0xA0;
     public const int VK_RSHIFT = 0xA1;
-    public const int VK_OEM_1 = 0xBA;      // ;
-    public const int VK_OEM_PLUS = 0xBB;   // =
-    public const int VK_OEM_COMMA = 0xBC;  // ,
-    public const int VK_OEM_MINUS = 0xBD;  // -
-    public const int VK_OEM_PERIOD = 0xBE; // .
-    public const int VK_OEM_4 = 0xDB;      // [
-    public const int VK_OEM_6 = 0xDD;      // ]
+    public const int VK_OEM_1 = 0xBA;      // ; :
+    public const int VK_OEM_PLUS = 0xBB;   // = +
+    public const int VK_OEM_COMMA = 0xBC;  // , <
+    public const int VK_OEM_MINUS = 0xBD;  // - _
+    public const int VK_OEM_PERIOD = 0xBE; // . >
+    public const int VK_OEM_2 = 0xBF;      // / ?
+    public const int VK_OEM_3 = 0xC0;      // ` ~
+    public const int VK_OEM_4 = 0xDB;      // [ {
+    public const int VK_OEM_5 = 0xDC;      // \ |
+    public const int VK_OEM_6 = 0xDD;      // ] }
+    public const int VK_OEM_7 = 0xDE;      // ' "
 
     public static readonly nint DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4;
 
@@ -303,6 +308,27 @@ internal static unsafe partial class Win32
 
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     public static partial nint GetModuleHandleW(string? lpModuleName);
+
+    public const uint LCMAP_TRADITIONAL_CHINESE = 0x04000000;
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial int LCMapStringEx(
+        string lpLocaleName, uint dwMapFlags,
+        char* lpSrcStr, int cchSrc,
+        char* lpDestStr, int cchDest,
+        nint lpVersionInformation, nint lpReserved, nint sortHandle);
+
+    public static string ToTraditionalChinese(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        char[] dst = new char[text.Length];
+        fixed (char* pSrc = text)
+        fixed (char* pDst = dst)
+        {
+            int len = LCMapStringEx("zh-CN", LCMAP_TRADITIONAL_CHINESE, pSrc, text.Length, pDst, dst.Length, 0, 0, 0);
+            return len > 0 ? new string(dst, 0, len) : text;
+        }
+    }
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
