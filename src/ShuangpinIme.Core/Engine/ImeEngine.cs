@@ -446,13 +446,12 @@ public sealed class ImeEngine
             return results;
         }
 
-        // Case 2: Only trailing partial (e.g., 1 letter typed)
+        // Case 2: Only trailing partial (e.g., single letter "l", "d", "w", or "sh")
         if (seg.Syllables.Length == 0 && !string.IsNullOrEmpty(seg.TrailingPartial))
         {
-            foreach (var (pyKey, e) in Lexicon.LookupPrefix(seg.TrailingPartial, 12))
+            foreach (var (pyKey, e) in LookupTopSingleCharsByPrefix(seg.TrailingPartial, 35))
             {
-                if (e.Text.Length != 1) continue;
-                double s = Lexicon.GetEffectiveScore(e, pyKey) + modeBonus - 15.0;
+                double s = Lexicon.GetEffectiveScore(e, pyKey) + modeBonus - 10.0;
                 if (s > topScore) topScore = s;
                 results.Add(new CandidateItem
                 {
@@ -666,12 +665,9 @@ public sealed class ImeEngine
                 }
                 else if (span == 1)
                 {
-                    // Single partial/initial token (e.g. "n" -> 你/那/能, "w" -> 我/为, "sh" -> 是/时/上)
+                    // Single partial/initial token (e.g. "l" -> 了/来, "d" -> 的/大, "w" -> 我/为, "sh" -> 是/时)
                     string tok = syllables[i];
-                    topMatches = Lexicon.LookupPrefix(tok, 80)
-                        .Where(x => x.Entry.Text.Length == 1)
-                        .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
-                        .Take(2)
+                    topMatches = LookupTopSingleCharsByPrefix(tok, 3)
                         .Select(x => x.Entry)
                         .ToList();
                     if (topMatches.Count == 0) continue;
@@ -761,5 +757,29 @@ public sealed class ImeEngine
             if (results.Count >= topK) break;
         }
         return results;
+    }
+
+    private List<(string PinyinKey, WordEntry Entry)> LookupTopSingleCharsByPrefix(string prefix, int maxReturn)
+    {
+        var bestByChar = new Dictionary<string, (string Py, WordEntry Entry, double Score)>(StringComparer.Ordinal);
+        foreach (var syl in PinyinTable.ValidSyllables)
+        {
+            if (!syl.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            int taken = 0;
+            foreach (var e in Lexicon.LookupExact(syl))
+            {
+                if (e.Text.Length != 1) continue;
+                double sc = Lexicon.GetEffectiveScore(e, syl);
+                if (!bestByChar.TryGetValue(e.Text, out var cur) || sc > cur.Score)
+                    bestByChar[e.Text] = (syl, e, sc);
+                if (++taken >= 5) break;
+            }
+        }
+
+        return bestByChar.Values
+            .OrderByDescending(x => x.Score)
+            .Take(maxReturn)
+            .Select(x => (x.Py, x.Entry))
+            .ToList();
     }
 }

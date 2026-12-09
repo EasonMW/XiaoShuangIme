@@ -177,6 +177,18 @@ if (Directory.Exists(dictsDir))
     bigEng.TraditionalChinese = true;
     TypeAndCheck(bigEng, "vsgo", "中國", "繁体输出转换钩子：vsgo -> 中國");
     bigEng.TraditionalChinese = false;
+
+    // Test single-letter / single-initial high-frequency recall
+    bigEng.InputMode = InputMode.QuanpinOnly;
+    bigEng.Clear(); foreach (char c in "l") bigEng.ProcessChar(c);
+    var stL = bigEng.GetViewState();
+    Assert(stL.Candidates.Select(c => c.Text).Contains("了") && stL.TotalCandidates >= 20, "单字母 l 首页含 了 且多页候选", $"total={stL.TotalCandidates}, page1={string.Join(",", stL.Candidates.Select(c => c.Text))}");
+    Console.WriteLine($"[INFO] l page1: {string.Join(" | ", stL.Candidates.Select(c => c.Text))} (total={stL.TotalCandidates})");
+    TypeAndCheck(bigEng, "d", "的", "单字母高频召回：d -> 的");
+    TypeAndCheck(bigEng, "w", "我", "单字母高频召回：w -> 我");
+    bigEng.Clear(); foreach (char c in "sh") bigEng.ProcessChar(c);
+    var stSh = bigEng.GetViewState();
+    Assert(stSh.TotalCandidates >= 20, "双声母 sh 多页候选", $"total={stSh.TotalCandidates}, page1={string.Join(",", stSh.Candidates.Select(c => c.Text))}");
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

@@ -126,7 +126,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.5.0";
+    private const string CurrentAppVersion = "1.5.1";
 
     public ImeHostApp()
     {
