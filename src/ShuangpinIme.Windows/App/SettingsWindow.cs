@@ -292,7 +292,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
             DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, "v1.6.2 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, "v1.7.0 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;
@@ -650,19 +650,22 @@ internal sealed unsafe class SettingsWindow : IDisposable
         // Bottom buttons
         float btnH = 34f * s;
         float btnY = my + mh - btnH - 18f * s;
-        float pW = 128f * s;
-        var pRect = new RectF(mx + mw - pW - 22f * s, btnY, pW, btnH);
-        FillRoundedRect(g, _dialogIsError ? Argb(255, 220, 38, 38) : Argb(255, 37, 99, 235), pRect.X, pRect.Y, pRect.Width, pRect.Height, 8f * s);
-        DrawText(g, _dialogPrimaryLabel ?? "确定", fBold, Argb(255, 255, 255, 255), pRect, StringAlignmentCenter, StringAlignmentCenter);
-        _hits.Add(new SettingsHit(pRect, SettingsAction.DialogPrimary));
-
-        if (!string.IsNullOrEmpty(_dialogSecondaryLabel))
+        if (!string.IsNullOrEmpty(_dialogPrimaryLabel))
         {
-            float sW = 92f * s;
-            var sRect = new RectF(pRect.X - sW - 10f * s, btnY, sW, btnH);
-            FillRoundedRect(g, Argb(255, 42, 51, 72), sRect.X, sRect.Y, sRect.Width, sRect.Height, 8f * s);
-            DrawText(g, _dialogSecondaryLabel, fNorm, Argb(255, 215, 226, 244), sRect, StringAlignmentCenter, StringAlignmentCenter);
-            _hits.Add(new SettingsHit(sRect, SettingsAction.DialogDismiss));
+            float pW = 128f * s;
+            var pRect = new RectF(mx + mw - pW - 22f * s, btnY, pW, btnH);
+            FillRoundedRect(g, _dialogIsError ? Argb(255, 220, 38, 38) : Argb(255, 37, 99, 235), pRect.X, pRect.Y, pRect.Width, pRect.Height, 8f * s);
+            DrawText(g, _dialogPrimaryLabel, fBold, Argb(255, 255, 255, 255), pRect, StringAlignmentCenter, StringAlignmentCenter);
+            _hits.Add(new SettingsHit(pRect, SettingsAction.DialogPrimary));
+
+            if (!string.IsNullOrEmpty(_dialogSecondaryLabel))
+            {
+                float sW = 92f * s;
+                var sRect = new RectF(pRect.X - sW - 10f * s, btnY, sW, btnH);
+                FillRoundedRect(g, Argb(255, 42, 51, 72), sRect.X, sRect.Y, sRect.Width, sRect.Height, 8f * s);
+                DrawText(g, _dialogSecondaryLabel, fNorm, Argb(255, 215, 226, 244), sRect, StringAlignmentCenter, StringAlignmentCenter);
+                _hits.Add(new SettingsHit(sRect, SettingsAction.DialogDismiss));
+            }
         }
     }
 

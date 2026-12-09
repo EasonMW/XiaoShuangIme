@@ -92,6 +92,97 @@ public static class AppUpdater
         return new AppUpdateCheckResult(false, false, currentVersion, currentVersion, "", ReleasesUrl, "", lastErr ?? "无法连接更新服务器");
     }
 
+    public static async Task<(bool Success, string? InstallerPath, string? Error)> DownloadInstallerAsync(
+        string downloadUrl,
+        string version,
+        Action<int>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        string safeVer = version.TrimStart('v', 'V');
+        string destPath = Path.Combine(Path.GetTempPath(), $"XiaoShuangIme_Setup_{safeVer}.exe");
+        string tmpPath = destPath + ".tmp";
+
+        string[] candidateUrls =
+        [
+            downloadUrl,
+            $"https://ghfast.top/{downloadUrl}",
+            $"https://gh-proxy.com/{downloadUrl}"
+        ];
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater/1.7");
+
+        string? lastErr = null;
+        foreach (var url in candidateUrls)
+        {
+            try
+            {
+                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    lastErr = $"HTTP {(int)resp.StatusCode}";
+                    continue;
+                }
+
+                long total = resp.Content.Headers.ContentLength ?? -1;
+                long downloaded = 0;
+                int lastPct = -1;
+
+                await using (var src = await resp.Content.ReadAsStreamAsync(ct))
+                await using (var dst = File.Create(tmpPath))
+                {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = await src.ReadAsync(buffer, ct)) > 0)
+                    {
+                        await dst.WriteAsync(buffer.AsMemory(0, read), ct);
+                        downloaded += read;
+                        if (total > 0)
+                        {
+                            int pct = (int)Math.Clamp(downloaded * 100L / total, 0, 100);
+                            if (pct != lastPct)
+                            {
+                                lastPct = pct;
+                                onProgress?.Invoke(pct);
+                            }
+                        }
+                    }
+                }
+
+                // Verify PE header ("MZ") and reasonable installer size (> 1MB)
+                var fi = new FileInfo(tmpPath);
+                if (fi.Length > 1024 * 1024)
+                {
+                    byte[] hdr = new byte[2];
+                    using (var check = File.OpenRead(tmpPath))
+                        _ = check.Read(hdr, 0, 2);
+
+                    if (hdr[0] == (byte)'M' && hdr[1] == (byte)'Z')
+                    {
+                        File.Move(tmpPath, destPath, overwrite: true);
+                        onProgress?.Invoke(100);
+                        return (true, destPath, null);
+                    }
+                }
+
+                lastErr = "下载的安装包校验失败";
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
+            }
+            finally
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
+        }
+
+        return (false, null, lastErr ?? "下载失败");
+    }
+
     private static int CompareVersions(string a, string b)
     {
         var va = Version.TryParse(a.TrimStart('v', 'V'), out var pa) ? pa : new Version(0, 0, 0);

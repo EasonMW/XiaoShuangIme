@@ -131,7 +131,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.6.2";
+    private const string CurrentAppVersion = "1.7.0";
 
     public ImeHostApp()
     {
@@ -1512,13 +1512,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 {
                     ShowAppNotice(
                         $"发现新版本 v{res.LatestVersion}",
-                        $"当前版本：v{res.CurrentVersion}\n最新版本：v{res.LatestVersion}\n\n{res.Notes}",
-                        "前往下载",
-                        () => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-                        {
-                            FileName = res.ReleasePageUrl,
-                            UseShellExecute = true
-                        }),
+                        $"当前版本：v{res.CurrentVersion}  →  最新版本：v{res.LatestVersion}\n\n{res.Notes}",
+                        "立即更新",
+                        () => StartDirectSelfUpdate(res),
                         "暂不更新");
                 }
                 else
@@ -1531,6 +1527,70 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 _isCheckingUpdate = false;
                 PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                 ShowAppNotice("检查更新异常", ex.Message, "知道了", isError: true);
+            }
+        });
+    }
+
+    private void StartDirectSelfUpdate(AppUpdateCheckResult res)
+    {
+        if (_isCheckingUpdate) return;
+        _isCheckingUpdate = true;
+        _settingsWindow.ShowModalDialog($"正在更新到 v{res.LatestVersion}", "正在连接下载服务器，请稍候...", primaryLabel: "");
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var (ok, installerPath, err) = AppUpdater.DownloadInstallerAsync(
+                    res.DownloadUrl,
+                    res.LatestVersion,
+                    pct =>
+                    {
+                        _settingsWindow.ShowModalDialog(
+                            $"正在下载新版本 v{res.LatestVersion}",
+                            $"下载进度：{pct}%\n\n下载完成后将自动静默安装并重启小双输入法。",
+                            primaryLabel: "");
+                        PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    }).GetAwaiter().GetResult();
+
+                _isCheckingUpdate = false;
+
+                if (ok && !string.IsNullOrEmpty(installerPath))
+                {
+                    _settingsWindow.ShowModalDialog($"下载完成", "正在启动自动升级程序，小双输入法将自动重启...", primaryLabel: "");
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = installerPath,
+                        Arguments = "/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
+                        UseShellExecute = true
+                    });
+
+                    // Gracefully exit current instance so installer replaces files cleanly
+                    PostMessageW(_hudHwnd, WM_CLOSE, 0, 0);
+                }
+                else
+                {
+                    ShowAppNotice(
+                        "自动下载失败",
+                        $"自动下载安装包失败：{err}\n\n你可以点击下方按钮打开 GitHub 页面手动下载。",
+                        "网页下载",
+                        () => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = res.ReleasePageUrl,
+                            UseShellExecute = true
+                        }),
+                        "关闭",
+                        isError: true);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                }
+            }
+            catch (Exception ex)
+            {
+                _isCheckingUpdate = false;
+                ShowAppNotice("更新异常", ex.Message, "知道了", isError: true);
+                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
             }
         });
     }
