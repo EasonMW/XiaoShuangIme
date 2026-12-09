@@ -1,0 +1,739 @@
+using ShuangpinIme.Core.Lexicon;
+using ShuangpinIme.Core.Models;
+using ShuangpinIme.Core.Pinyin;
+
+namespace ShuangpinIme.Core.Engine;
+
+public sealed class ImeEngine
+{
+    public LexiconStore Lexicon { get; }
+    public ShuangpinScheme ActiveScheme { get; set; }
+    public InputMode InputMode { get; set; } = InputMode.HybridShuangpinAndQuanpin;
+    public int PageSize { get; set; } = 5;
+    public bool IsChineseMode { get; set; } = true;
+
+    private string _rawInput = "";
+    private string? _lastCommittedWord;
+    private string _pendingPhraseText = "";
+    private string _pendingPhrasePinyin = "";
+    private List<CandidateItem> _allCandidates = [];
+    private int _pageIndex;
+    private int _highlightIndex;
+    private bool _isAssociationMode;
+    private string _preeditDisplay = "";
+
+    public ImeEngine(LexiconStore lexicon, ShuangpinScheme activeScheme)
+    {
+        Lexicon = lexicon;
+        ActiveScheme = activeScheme;
+    }
+
+    public bool HasActiveComposition => _rawInput.Length > 0;
+    public bool HasCandidates => _allCandidates.Count > 0;
+
+    public void Clear()
+    {
+        _rawInput = "";
+        _preeditDisplay = "";
+        _pendingPhraseText = "";
+        _pendingPhrasePinyin = "";
+        _allCandidates.Clear();
+        _pageIndex = 0;
+        _highlightIndex = 0;
+        _isAssociationMode = false;
+    }
+
+    public void DismissAssociation()
+    {
+        if (_isAssociationMode)
+        {
+            _allCandidates.Clear();
+            _isAssociationMode = false;
+            _pageIndex = 0;
+            _highlightIndex = 0;
+        }
+    }
+
+    public void ProcessChar(char ch)
+    {
+        _isAssociationMode = false;
+        _rawInput += char.ToLowerInvariant(ch);
+        _pageIndex = 0;
+        _highlightIndex = 0;
+        RebuildCandidates();
+    }
+
+    public bool Backspace()
+    {
+        if (_rawInput.Length == 0)
+        {
+            DismissAssociation();
+            return false;
+        }
+
+        _rawInput = _rawInput[..^1];
+        _pageIndex = 0;
+        _highlightIndex = 0;
+        if (_rawInput.Length == 0)
+            Clear();
+        else
+            RebuildCandidates();
+        return true;
+    }
+
+    public bool NextPage()
+    {
+        if (_allCandidates.Count == 0) return false;
+        int maxPage = (_allCandidates.Count - 1) / PageSize;
+        if (_pageIndex < maxPage)
+        {
+            _pageIndex++;
+            _highlightIndex = 0;
+            return true;
+        }
+        return false;
+    }
+
+    public bool PrevPage()
+    {
+        if (_pageIndex > 0)
+        {
+            _pageIndex--;
+            _highlightIndex = 0;
+            return true;
+        }
+        return false;
+    }
+
+    public void MoveHighlight(int delta)
+    {
+        var pageItems = GetCurrentPageCandidates();
+        if (pageItems.Count == 0) return;
+        _highlightIndex = (_highlightIndex + delta + pageItems.Count) % pageItems.Count;
+    }
+
+    public string? CommitHighlighted() => SelectCandidate(_highlightIndex);
+
+    public string? CommitRawEnglish()
+    {
+        if (_rawInput.Length == 0) return null;
+        string raw = _rawInput;
+        Clear();
+        return raw;
+    }
+
+    public string? SelectCandidate(int indexOnPage)
+    {
+        int globalIdx = _pageIndex * PageSize + indexOnPage;
+        if (globalIdx < 0 || globalIdx >= _allCandidates.Count) return null;
+
+        var chosen = _allCandidates[globalIdx];
+        string committed = chosen.Text;
+
+        // Stronger boost if user intentionally chose a non-top candidate (correction learning!)
+        int boost = globalIdx > 0 ? 3 : 1;
+        Lexicon.RecordCommit(committed, chosen.PinyinDisplay, _lastCommittedWord, boost);
+        _lastCommittedWord = committed;
+
+        if (!_isAssociationMode && !string.IsNullOrWhiteSpace(chosen.PinyinDisplay))
+        {
+            _pendingPhraseText += committed;
+            _pendingPhrasePinyin = string.IsNullOrEmpty(_pendingPhrasePinyin)
+                ? chosen.PinyinDisplay
+                : $"{_pendingPhrasePinyin} {chosen.PinyinDisplay}";
+        }
+
+        if (_isAssociationMode || chosen.ConsumedLength <= 0 || chosen.ConsumedLength >= _rawInput.Length)
+        {
+            // Automatic phrase learning: if user assembled a multi-part phrase (2..6 chars), learn it!
+            if (_pendingPhraseText.Length >= 2 && _pendingPhraseText.Length <= 6 &&
+                _pendingPhraseText != committed && !string.IsNullOrWhiteSpace(_pendingPhrasePinyin))
+            {
+                Lexicon.RecordCommit(_pendingPhraseText, _pendingPhrasePinyin, null, boostWeight: 3);
+            }
+            Clear();
+            TriggerAssociation(committed);
+        }
+        else
+        {
+            // Partial selection (e.g. selected first part of a longer buffer)
+            _rawInput = _rawInput[chosen.ConsumedLength..];
+            _pageIndex = 0;
+            _highlightIndex = 0;
+            RebuildCandidates();
+        }
+
+        return committed;
+    }
+
+    private void TriggerAssociation(string committedWord)
+    {
+        var nextWords = Lexicon.GetNextWordAssociations(committedWord, PageSize * 2);
+        if (nextWords.Count == 0) return;
+
+        _allCandidates = nextWords.Select(x => new CandidateItem
+        {
+            Text = x.Word,
+            PinyinDisplay = "",
+            SourceTag = "联想",
+            Score = x.Score,
+            ConsumedLength = 0
+        }).ToList();
+        _isAssociationMode = true;
+        _preeditDisplay = $"联想：{committedWord} →";
+        _pageIndex = 0;
+        _highlightIndex = 0;
+    }
+
+    public List<CandidateItem> GetCurrentPageCandidates()
+    {
+        int start = _pageIndex * PageSize;
+        if (start >= _allCandidates.Count) return [];
+        int take = Math.Min(PageSize, _allCandidates.Count - start);
+        return _allCandidates.GetRange(start, take);
+    }
+
+    public ImeViewState GetViewState() => new()
+    {
+        RawInput = _rawInput,
+        PreeditDisplay = _preeditDisplay,
+        Candidates = GetCurrentPageCandidates(),
+        PageIndex = _pageIndex,
+        PageSize = PageSize,
+        TotalCandidates = _allCandidates.Count,
+        HighlightIndex = _highlightIndex,
+        IsAssociationMode = _isAssociationMode,
+        IsChineseMode = IsChineseMode,
+        ActiveSchemeName = ActiveScheme.Name,
+        InputMode = InputMode
+    };
+
+    private void RebuildCandidates()
+    {
+        _allCandidates.Clear();
+        if (string.IsNullOrEmpty(_rawInput))
+        {
+            _preeditDisplay = "";
+            return;
+        }
+
+        var merged = new Dictionary<string, CandidateItem>(StringComparer.Ordinal);
+        bool runWubi = InputMode is InputMode.Wubi86 or InputMode.WubiAndPinyin;
+        bool runShuangpin = InputMode is InputMode.HybridShuangpinAndQuanpin or InputMode.ShuangpinOnly or InputMode.XiaoheYinXing;
+        bool runQuanpin = InputMode is InputMode.HybridShuangpinAndQuanpin or InputMode.QuanpinOnly or InputMode.WubiAndPinyin;
+        bool allowShape = InputMode == InputMode.XiaoheYinXing || (InputMode == InputMode.HybridShuangpinAndQuanpin && ActiveScheme.SupportsShapeAssist);
+
+        string? bestPreedit = null;
+        double bestPreeditScore = double.NegativeInfinity;
+
+        if (runWubi && _rawInput.Length <= 4 && !_rawInput.Contains(';'))
+        {
+            var wbItems = DecodeWubi(_rawInput, InputMode == InputMode.Wubi86 ? 45.0 : 24.0, out double wbTop);
+            if (wbItems.Count > 0 && wbTop > bestPreeditScore)
+            {
+                bestPreeditScore = wbTop;
+                bestPreedit = $"五笔: {_rawInput}";
+            }
+            MergeCandidates(merged, wbItems);
+        }
+
+        if (runShuangpin)
+        {
+            var spSegs = PinyinTable.SegmentShuangpin(ActiveScheme, _rawInput, allowShape);
+            foreach (var seg in spSegs)
+            {
+                double segBonus = seg.ShapeFilter is not null ? 28.0 : 4.0;
+                var items = DecodeSegmentation(seg, _rawInput.Length, segBonus, out double topScore);
+                if (items.Count > 0 && topScore > bestPreeditScore)
+                {
+                    bestPreeditScore = topScore;
+                    bestPreedit = FormatPreedit(seg);
+                }
+                MergeCandidates(merged, items);
+            }
+        }
+
+        if (runQuanpin)
+        {
+            var qpSegs = PinyinTable.SegmentFullPinyin(_rawInput);
+            int minQpSyllables = qpSegs.Count > 0 ? qpSegs.Min(s => s.Syllables.Length) : 0;
+            foreach (var seg in qpSegs)
+            {
+                // Prefer minimal-syllable full-pinyin segmentation (e.g. "tian" over "ti'an")
+                double fullBonus = seg.TrailingPartial is null && seg.Syllables.All(s => s.Length >= 2) ? 10.0 : 0.0;
+                fullBonus -= (seg.Syllables.Length - minQpSyllables) * 18.0;
+                var items = DecodeSegmentation(seg, _rawInput.Length, fullBonus, out double topScore);
+                if (items.Count > 0 && topScore > bestPreeditScore)
+                {
+                    bestPreeditScore = topScore;
+                    bestPreedit = FormatPreedit(seg);
+                }
+                MergeCandidates(merged, items);
+            }
+        }
+
+        // Last-resort fallback: if still empty (e.g. typo or partial prefix), match longest valid prefix so box is never dead-blank
+        if (merged.Count == 0 && _rawInput.Length >= 1 && !runWubi)
+        {
+            for (int len = _rawInput.Length; len >= 1 && merged.Count == 0; len--)
+            {
+                string pref = _rawInput[..len];
+                foreach (var (pyKey, e) in Lexicon.LookupPrefix(pref, 15))
+                {
+                    merged[e.Text] = new CandidateItem
+                    {
+                        Text = e.Text,
+                        PinyinDisplay = pyKey,
+                        ShapeCode = e.ShapeCode,
+                        SourceTag = "补全",
+                        Score = Lexicon.GetEffectiveScore(e, pyKey),
+                        ConsumedLength = len
+                    };
+                }
+            }
+        }
+
+        _allCandidates = merged.Values
+            .OrderByDescending(c => c.ConsumedLength == _rawInput.Length ? 1 : 0)
+            .ThenByDescending(c => c.Score)
+            .Take(100)
+            .ToList();
+
+        _preeditDisplay = bestPreedit ?? _rawInput;
+    }
+
+    private List<CandidateItem> DecodeWubi(string code, double modeBonus, out double topScore)
+    {
+        Lexicon.EnsureWubiLoaded();
+        var results = new List<CandidateItem>();
+        topScore = double.NegativeInfinity;
+
+        var exact = Lexicon.LookupWubiExact(code)
+            .OrderByDescending(e => Lexicon.GetEffectiveScore(e, code))
+            .Take(35);
+
+        foreach (var e in exact)
+        {
+            double s = Lexicon.GetEffectiveScore(e, code) + modeBonus + 55.0;
+            if (s > topScore) topScore = s;
+            results.Add(new CandidateItem
+            {
+                Text = e.Text,
+                PinyinDisplay = code,
+                ShapeCode = code,
+                SourceTag = "五笔",
+                Score = s,
+                ConsumedLength = code.Length
+            });
+        }
+
+        if (results.Count < 15 && code.Length < 4)
+        {
+            foreach (var (wbCode, e) in Lexicon.LookupWubiPrefix(code, 20).OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.Code)))
+            {
+                double s = Lexicon.GetEffectiveScore(e, wbCode) + modeBonus + 5.0;
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = wbCode,
+                    ShapeCode = wbCode,
+                    SourceTag = "五笔",
+                    Score = s,
+                    ConsumedLength = code.Length
+                });
+            }
+        }
+        else if (code.Contains('z'))
+        {
+            foreach (var (wbCode, e) in Lexicon.LookupWubiPrefix(code, 25).OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.Code)))
+            {
+                double s = Lexicon.GetEffectiveScore(e, wbCode) + modeBonus + 30.0;
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = wbCode,
+                    ShapeCode = wbCode,
+                    SourceTag = "五笔",
+                    Score = s,
+                    ConsumedLength = code.Length
+                });
+            }
+        }
+
+        return results;
+    }
+
+    private static string FormatPreedit(SyllableSegmentation seg)
+    {
+        var baseStr = string.Join('\'', seg.Syllables);
+        if (!string.IsNullOrEmpty(seg.ShapeFilter))
+            return $"{baseStr} [{seg.ShapeFilter}]";
+        if (!string.IsNullOrEmpty(seg.TrailingPartial))
+            return string.IsNullOrEmpty(baseStr) ? seg.TrailingPartial : $"{baseStr}'{seg.TrailingPartial}";
+        return baseStr;
+    }
+
+    private static void MergeCandidates(Dictionary<string, CandidateItem> merged, List<CandidateItem> items)
+    {
+        foreach (var item in items)
+        {
+            if (!merged.TryGetValue(item.Text, out var existing) || item.Score > existing.Score)
+                merged[item.Text] = item;
+        }
+    }
+
+    private List<CandidateItem> DecodeSegmentation(SyllableSegmentation seg, int rawLen, double modeBonus, out double topScore)
+    {
+        var results = new List<CandidateItem>();
+        topScore = double.NegativeInfinity;
+
+        string tag = seg.ShapeFilter is not null
+            ? "音形"
+            : (seg.IsShuangpin ? "双拼" : "全拼");
+
+        // Case 1: Xiaohe YinXing / Shape filter on single syllable (e.g., "mkry" -> ming + shape "ry" -> 明)
+        if (!string.IsNullOrEmpty(seg.ShapeFilter) && seg.Syllables.Length == 1)
+        {
+            string sylKey = seg.Syllables[0];
+            var exact = Lexicon.LookupExact(sylKey);
+            foreach (var e in exact)
+            {
+                if (e.ShapeCode is null) continue;
+                bool fullMatch = e.ShapeCode.Equals(seg.ShapeFilter, StringComparison.OrdinalIgnoreCase);
+                bool prefixMatch = e.ShapeCode.StartsWith(seg.ShapeFilter, StringComparison.OrdinalIgnoreCase);
+                if (!fullMatch && !prefixMatch) continue;
+
+                double s = Lexicon.GetEffectiveScore(e, sylKey) + modeBonus + (fullMatch ? 35.0 : 18.0);
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = sylKey,
+                    ShapeCode = e.ShapeCode,
+                    SourceTag = "音形",
+                    Score = s,
+                    ConsumedLength = rawLen
+                });
+            }
+            return results;
+        }
+
+        // Case 2: Only trailing partial (e.g., 1 letter typed)
+        if (seg.Syllables.Length == 0 && !string.IsNullOrEmpty(seg.TrailingPartial))
+        {
+            foreach (var (pyKey, e) in Lexicon.LookupPrefix(seg.TrailingPartial, 12))
+            {
+                if (e.Text.Length != 1) continue;
+                double s = Lexicon.GetEffectiveScore(e, pyKey) + modeBonus - 15.0;
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = pyKey,
+                    ShapeCode = e.ShapeCode,
+                    SourceTag = tag,
+                    Score = s,
+                    ConsumedLength = rawLen
+                });
+            }
+            return results;
+        }
+
+        // Case 3: Exact full-key phrase/char match
+        string fullKey = string.Join(' ', seg.Syllables);
+        bool hasTrailing = !string.IsNullOrEmpty(seg.TrailingPartial);
+
+        if (!hasTrailing)
+        {
+            foreach (var e in Lexicon.LookupExact(fullKey).OrderByDescending(x => Lexicon.GetEffectiveScore(x, fullKey)).Take(60))
+            {
+                double s = Lexicon.GetEffectiveScore(e, fullKey) + modeBonus + 40.0 + seg.Syllables.Length * 6.0;
+                if (_lastCommittedWord is not null)
+                    s += Lexicon.GetBigramBonus(_lastCommittedWord, e.Text);
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = fullKey,
+                    ShapeCode = e.ShapeCode,
+                    SourceTag = tag,
+                    Score = s,
+                    ConsumedLength = rawLen
+                });
+            }
+
+            // 简拼 & 全简混拼 match (e.g. "shm" -> 什么, "zmyang" -> 怎么样, "weishm" -> 为什么, "zgren" -> 中国人)
+            bool hasInitialToken = seg.Syllables.Any(x => x.Length == 1 || x is "zh" or "ch" or "sh");
+            if (seg.Syllables.Length >= 2 && seg.Syllables.Length <= 6 && hasInitialToken)
+            {
+                string initKey = string.Join(' ', seg.Syllables.Select(x => x[0]));
+                var initMatches = Lexicon.LookupInitials(initKey);
+
+                // Pre-fetch valid character sets for any full-syllable positions to ensure exact match on full syllables!
+                HashSet<char>?[]? fullCharFilters = null;
+                for (int idx = 0; idx < seg.Syllables.Length; idx++)
+                {
+                    string tok = seg.Syllables[idx];
+                    if (tok.Length >= 2 && tok is not ("zh" or "ch" or "sh"))
+                    {
+                        fullCharFilters ??= new HashSet<char>?[seg.Syllables.Length];
+                        var set = new HashSet<char>();
+                        foreach (var chEntry in Lexicon.LookupExact(tok))
+                            if (chEntry.Text.Length == 1) set.Add(chEntry.Text[0]);
+                        fullCharFilters[idx] = set;
+                    }
+                }
+
+                foreach (var e in initMatches.OrderByDescending(x => Lexicon.GetEffectiveScore(x, initKey)))
+                {
+                    if (fullCharFilters is not null)
+                    {
+                        if (e.Text.Length != seg.Syllables.Length) continue;
+                        bool ok = true;
+                        for (int idx = 0; idx < fullCharFilters.Length; idx++)
+                        {
+                            var fSet = fullCharFilters[idx];
+                            if (fSet is not null && !fSet.Contains(e.Text[idx])) { ok = false; break; }
+                        }
+                        if (!ok) continue;
+                    }
+
+                    double bonus = fullCharFilters is not null ? 32.0 : 18.0;
+                    double s = Lexicon.GetEffectiveScore(e, initKey) + modeBonus + bonus;
+                    if (s > topScore) topScore = s;
+                    results.Add(new CandidateItem
+                    {
+                        Text = e.Text,
+                        PinyinDisplay = initKey,
+                        ShapeCode = e.ShapeCode,
+                        SourceTag = "简拼",
+                        Score = s,
+                        ConsumedLength = rawLen
+                    });
+                    if (results.Count >= 30) break;
+                }
+            }
+        }
+        else if (seg.Syllables.Length >= 1 && !string.IsNullOrEmpty(seg.TrailingPartial))
+        {
+            // Prefix phrase completion (works for BOTH Full Pinyin AND odd-key Shuangpin! e.g. "shenm" -> 什么, "vsg" -> 中国)
+            string phrasePrefix = $"{fullKey} {seg.TrailingPartial}";
+            foreach (var (pyKey, e) in Lexicon.LookupPrefix(phrasePrefix, 180)
+                .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
+                .Take(20))
+            {
+                int pySylCount = pyKey.Count(c => c == ' ') + 1;
+                double lenBonus = pySylCount == seg.Syllables.Length + 1 ? 36.0 : 12.0;
+                double s = Lexicon.GetEffectiveScore(e, pyKey) + modeBonus + lenBonus;
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = pyKey,
+                    ShapeCode = e.ShapeCode,
+                    SourceTag = "补全",
+                    Score = s,
+                    ConsumedLength = rawLen
+                });
+            }
+        }
+
+        // Case 4: Top-K Beam Viterbi Whole-Sentence Decoding (works for full syllables, mixed 简拼/全简混拼, AND trailing partials!)
+        string[] viterbiTokens = hasTrailing
+            ? [.. seg.Syllables, seg.TrailingPartial!]
+            : seg.Syllables;
+
+        if (viterbiTokens.Length >= 2)
+        {
+            var sentences = DecodeViterbiTopK(viterbiTokens, topK: 3);
+            foreach (var (text, score) in sentences)
+            {
+                double s = score + modeBonus + (hasTrailing ? 22.0 : 30.0);
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = text,
+                    PinyinDisplay = fullKey,
+                    SourceTag = tag,
+                    Score = s,
+                    ConsumedLength = rawLen
+                });
+            }
+        }
+
+        // Case 5: Prefix words & single-char homophones for partial selection / pagination
+        for (int take = Math.Min(seg.Syllables.Length - (hasTrailing ? 0 : 1), 4); take >= 1; take--)
+        {
+            string subKey = string.Join(' ', seg.Syllables.Take(take));
+            int consumed = seg.IsShuangpin ? take * 2 : seg.Syllables.Take(take).Sum(x => x.Length);
+            var subMatches = Lexicon.LookupExact(subKey)
+                .OrderByDescending(e => Lexicon.GetEffectiveScore(e, subKey))
+                .Take(take == 1 ? 30 : 10);
+
+            foreach (var e in subMatches)
+            {
+                double s = Lexicon.GetEffectiveScore(e, subKey) + modeBonus - (seg.Syllables.Length - take) * 8.0;
+                if (s > topScore) topScore = s;
+                results.Add(new CandidateItem
+                {
+                    Text = e.Text,
+                    PinyinDisplay = subKey,
+                    ShapeCode = e.ShapeCode,
+                    SourceTag = tag,
+                    Score = s,
+                    ConsumedLength = Math.Min(consumed, rawLen)
+                });
+            }
+        }
+
+        return results;
+    }
+
+    private List<(string Text, double Score)> DecodeViterbiTopK(string[] syllables, int topK = 3)
+    {
+        int n = syllables.Length;
+        const int beamWidth = 6;
+        // Word insertion penalty: strongly prefers fewer, longer coherent words/idioms (e.g. "我 + 听天由命" over "我听 + 天 + 又名")
+        const double wordInsertionPenalty = 26.0;
+
+        var dp = new List<(string Text, string LastWord, double Score)>[n + 1];
+        for (int i = 0; i <= n; i++) dp[i] = [];
+        dp[0].Add(("", _lastCommittedWord ?? "", 0.0));
+
+        for (int i = 0; i < n; i++)
+        {
+            if (dp[i].Count == 0) continue;
+            if (dp[i].Count > beamWidth)
+            {
+                dp[i].Sort((a, b) => b.Score.CompareTo(a.Score));
+                dp[i].RemoveRange(beamWidth, dp[i].Count - beamWidth);
+            }
+
+            int maxSpan = Math.Min(6, n - i);
+            for (int span = 1; span <= maxSpan; span++)
+            {
+                // Check if this span contains any partial/initial token (e.g. "z", "m", "sh", "q")
+                bool spanHasPartial = false;
+                for (int k = 0; k < span; k++)
+                {
+                    if (!PinyinTable.ValidSyllables.Contains(syllables[i + k]))
+                    {
+                        spanHasPartial = true;
+                        break;
+                    }
+                }
+
+                string key = string.Join(' ', syllables, i, span);
+                List<WordEntry> topMatches;
+                double partialPenalty = 0.0;
+
+                if (!spanHasPartial)
+                {
+                    var matches = Lexicon.LookupExact(key);
+                    if (matches.Count == 0) continue;
+                    topMatches = matches
+                        .OrderByDescending(m => Lexicon.GetEffectiveScore(m, key))
+                        .Take(span == 1 ? 3 : 2)
+                        .ToList();
+                }
+                else if (span == 1)
+                {
+                    // Single partial/initial token (e.g. "n" -> 你/那/能, "w" -> 我/为, "sh" -> 是/时/上)
+                    string tok = syllables[i];
+                    topMatches = Lexicon.LookupPrefix(tok, 80)
+                        .Where(x => x.Entry.Text.Length == 1)
+                        .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
+                        .Take(2)
+                        .Select(x => x.Entry)
+                        .ToList();
+                    if (topMatches.Count == 0) continue;
+                    partialPenalty = 10.0;
+                }
+                else if (span <= 4)
+                {
+                    // Multi-token span containing initials or trailing partial (e.g. "z m" -> 怎么, "tian q" -> 天气, "z m yang" -> 怎么样)
+                    if (span == 2 && PinyinTable.ValidSyllables.Contains(syllables[i]))
+                    {
+                        // Full + partial prefix (e.g. "tian q" -> 天气)
+                        string pref = $"{syllables[i]} {syllables[i + 1]}";
+                        topMatches = Lexicon.LookupPrefix(pref, 80)
+                            .Where(x => x.Entry.Text.Length == 2)
+                            .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
+                            .Take(2)
+                            .Select(x => x.Entry)
+                            .ToList();
+                        partialPenalty = 4.0;
+                    }
+                    else
+                    {
+                        topMatches = [];
+                    }
+
+                    if (topMatches.Count == 0)
+                    {
+                        var initChars = new char[span * 2 - 1];
+                        for (int k = 0; k < span; k++)
+                        {
+                            initChars[k * 2] = syllables[i + k][0];
+                            if (k + 1 < span) initChars[k * 2 + 1] = ' ';
+                        }
+                        string initKey = new string(initChars);
+                        var initList = Lexicon.LookupInitials(initKey);
+                        if (initList.Count == 0) continue;
+
+                        topMatches = initList
+                            .Where(e => e.Text.Length == span)
+                            .OrderByDescending(e => Lexicon.GetEffectiveScore(e, initKey))
+                            .Take(2)
+                            .ToList();
+                        if (topMatches.Count == 0) continue;
+                        partialPenalty = 8.0 * span;
+                    }
+                }
+                else
+                {
+                    continue;
+                }
+
+                // Superlinear cohesion bonus for 3+ char words & 4-char idioms
+                double spanCohesionBonus = span switch
+                {
+                    1 => 0.0,
+                    2 => 16.0,
+                    3 => 42.0,
+                    4 => 76.0,
+                    _ => 90.0 + (span - 4) * 18.0
+                };
+
+                foreach (var cur in dp[i])
+                {
+                    foreach (var m in topMatches)
+                    {
+                        double baseScore = Lexicon.GetEffectiveScore(m, key);
+                        double step = baseScore * span + spanCohesionBonus - wordInsertionPenalty - partialPenalty;
+                        if (!string.IsNullOrEmpty(cur.LastWord))
+                            step += Lexicon.GetBigramBonus(cur.LastWord, m.Text);
+
+                        dp[i + span].Add((cur.Text + m.Text, m.Text, cur.Score + step));
+                    }
+                }
+            }
+        }
+
+        if (dp[n].Count == 0) return [];
+
+        dp[n].Sort((a, b) => b.Score.CompareTo(a.Score));
+        var results = new List<(string Text, double Score)>(topK);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in dp[n])
+        {
+            if (!seen.Add(item.Text)) continue;
+            double normScore = item.Score / Math.Max(1.0, n);
+            results.Add((item.Text, normScore));
+            if (results.Count >= topK) break;
+        }
+        return results;
+    }
+}

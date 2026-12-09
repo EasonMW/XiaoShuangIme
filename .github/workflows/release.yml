@@ -1,0 +1,52 @@
+name: Release XiaoShuangIme
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download rime-ice & wubi86 dictionaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dicts | Out-Null
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml" -OutFile "dicts/8105.dict.yaml"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml" -OutFile "dicts/base.dict.yaml"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/rime/rime-wubi/master/wubi86.dict.yaml" -OutFile "dicts/wubi86.dict.yaml"
+
+      - name: Run Core Unit Tests
+        run: dotnet run --project tests/ShuangpinIme.Core.Tests/ShuangpinIme.Core.Tests.csproj
+
+      - name: Publish Windows Native AOT
+        run: dotnet publish src/ShuangpinIme.Windows/ShuangpinIme.Windows.csproj -c Release -r win-x64
+
+      - name: Build Inno Setup Installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) { choco install innosetup -y --no-progress }
+          iscc installer/XiaoShuangIme.iss
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            installer/output/*.exe
+            src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe
+          generate_release_notes: true

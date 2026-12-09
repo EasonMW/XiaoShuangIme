@@ -1,0 +1,27 @@
+# Build outputs
+bin/
+obj/
+publish/
+*.user
+*.suo
+*.pdb
+*.tmp
+
+# Runtime data & large dictionary caches (auto-downloaded in CI & runtime)
+config.json
+user_dict.json
+dicts/*.yaml
+dicts/*.scel
+dicts/lexicon.bin
+
+# Installer binaries
+installer/output/
+
+# Legacy standalone overlay prototype at root
+/Program.cs
+/ShuangpinOverlay.csproj
+/App/
+/Models/
+/Native/
+/Rendering/
+/Assets/

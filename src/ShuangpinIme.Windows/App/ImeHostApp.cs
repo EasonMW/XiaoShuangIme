@@ -1,0 +1,1303 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using ShuangpinIme.Core.Engine;
+using ShuangpinIme.Core.Lexicon;
+using ShuangpinIme.Core.Models;
+using ShuangpinIme.Core.Schemes;
+using ShuangpinIme.Windows.Native;
+using ShuangpinIme.Windows.Rendering;
+using static ShuangpinIme.Windows.Native.Win32;
+
+namespace ShuangpinIme.Windows.App;
+
+internal sealed unsafe class ImeHostApp : IDisposable
+{
+    private const string HudClassName = "ShuangpinImeHudClass";
+    private const string CandClassName = "ShuangpinImeCandClass";
+    private const uint TrayIconId = 1001;
+
+    private const int HotkeyToggleHud = 1;
+    private const int HotkeyToggleClickThrough = 2;
+    private const int HotkeyToggleImeCn = 3;
+
+    private const uint WM_REFRESH_UI = WM_APP + 2;
+    private const nuint TimerAutoHideHud = 101;
+    private const uint AutoHideDelayMs = 1800;
+
+    // Menu command IDs
+    private const uint CmdSchemeBase = 2000;
+    private const uint CmdModeBase = 2500; // 2500..2503
+    private const uint CmdToggleImeEnabled = 3000;
+    private const uint CmdImportRule = 3001;
+    private const uint CmdExportTemplate = 3002;
+    private const uint CmdImportDict = 3003;
+    private const uint CmdUpdateDictNow = 3004;
+    private const uint CmdToggleAutoUpdateDict = 3005;
+    private const uint CmdToggleTopMost = 3010;
+    private const uint CmdToggleClickThrough = 3011;
+    private const uint CmdToggleLiveHighlight = 3012;
+    private const uint CmdToggleHudVisible = 3013;
+    private const uint CmdToggleShapeHints = 3014;
+    private const uint CmdToggleAutoHideHud = 3015;
+    private const uint CmdToggleAutoStart = 3016;
+    private const uint CmdOpenSettings = 3020;
+    private const uint CmdExit = 3099;
+    private const uint CmdOpacityBase = 3100;
+    private const uint CmdScaleBase = 3200;
+
+    private static readonly (string Label, byte Alpha)[] OpacityPresets =
+    [
+        ("100% (不透明)", 255),
+        ("90% (推荐)", 232),
+        ("80%", 204),
+        ("65%", 166),
+        ("50%", 128),
+    ];
+
+    private static readonly int[] ScalePresets = [80, 90, 100, 115, 130];
+
+    private static readonly (InputMode Mode, string Label)[] InputModes =
+    [
+        (InputMode.HybridShuangpinAndQuanpin, "双拼 + 全拼混输 (推荐)"),
+        (InputMode.QuanpinOnly, "只用全拼模式"),
+        (InputMode.XiaoheYinXing, "小鹤音形 (双拼 + 鹤形)"),
+        (InputMode.ShuangpinOnly, "纯双拼模式"),
+        (InputMode.Wubi86, "五笔 86 模式"),
+        (InputMode.WubiAndPinyin, "五笔 + 拼音混输")
+    ];
+
+    private static ImeHostApp? _instance;
+
+    private readonly nint _hInstance;
+    private readonly string _baseDir;
+    private readonly string _schemesDir;
+    private readonly string _dictsDir;
+    private readonly string _configPath;
+    private readonly string _userDictPath;
+
+    private readonly AppConfig _config;
+    private readonly LexiconStore _lexicon;
+    private readonly List<ShuangpinScheme> _schemes;
+    private readonly ImeEngine _engine;
+    private readonly KeyboardRenderer _hudRenderer;
+    private readonly CandidateRenderer _candRenderer;
+    private readonly SettingsWindow _settingsWindow;
+    private readonly HashSet<string> _pressedKeys = new(StringComparer.OrdinalIgnoreCase);
+
+    public AppConfig Config => _config;
+    public InputMode CurrentInputMode => _engine.InputMode;
+    public string ActiveSchemeId => _engine.ActiveScheme.Id;
+    public IReadOnlyList<ShuangpinScheme> AllSchemes => _schemes;
+    public int PinyinWordCount => _lexicon.TotalEntries;
+    public int WubiWordCount => _lexicon.WubiEntries;
+    public int UserLearnedCount => _lexicon.UserLearnedCount;
+    public bool IsUpdatingDict => _isUpdatingDict;
+    public nint LargeIconHandle => _hIconLarge;
+    public nint SmallIconHandle => _hIconSmall;
+
+    private nint _hudHwnd;
+    private nint _candHwnd;
+    private nint _hHook;
+    private nint _hIconLarge;
+    private nint _hIconSmall;
+    private nint _hTrayIconCn;
+    private nint _hTrayIconCnYx;
+    private nint _hTrayIconEn;
+    private nint _hTrayIconOff;
+    private bool _trayAdded;
+    private bool _hudVisible;
+    private bool _candVisible;
+    private bool _isDragging;
+    private int _dragOffsetX;
+    private int _dragOffsetY;
+    private int _hudX;
+    private int _hudY;
+    private uint _dpi = 96;
+
+    // Track solo Left-Shift tap for CN/EN switching
+    private bool _lShiftDownAlone;
+    private bool _isUpdatingDict;
+
+    public ImeHostApp()
+    {
+        _instance = this;
+        _hInstance = GetModuleHandleW(null);
+        _baseDir = AppContext.BaseDirectory;
+        _schemesDir = Path.Combine(_baseDir, "schemes");
+        _dictsDir = Path.Combine(_baseDir, "dicts");
+        _configPath = Path.Combine(_baseDir, "config.json");
+        _userDictPath = Path.Combine(_baseDir, "user_dict.json");
+
+        Directory.CreateDirectory(_schemesDir);
+        Directory.CreateDirectory(_dictsDir);
+
+        _config = LoadConfig();
+        _lexicon = new LexiconStore();
+        bool startWithWubi = _config.InputMode is InputMode.Wubi86 or InputMode.WubiAndPinyin;
+        _lexicon.LoadDirectory(_dictsDir, loadWubiImmediately: startWithWubi);
+        _lexicon.LoadUserDict(_userDictPath);
+
+        _schemes = SchemeCatalog.LoadAll(_schemesDir);
+        var activeScheme = _schemes.FirstOrDefault(s => s.Id.Equals(_config.ActiveSchemeId, StringComparison.OrdinalIgnoreCase))
+            ?? _schemes[0];
+
+        _engine = new ImeEngine(_lexicon, activeScheme)
+        {
+            InputMode = _config.InputMode,
+            PageSize = Math.Clamp(_config.PageSize, 5, 9),
+            IsChineseMode = true
+        };
+
+        _hudRenderer = new KeyboardRenderer();
+        _candRenderer = new CandidateRenderer();
+        _settingsWindow = new SettingsWindow(this, _hInstance);
+        _hudVisible = _config.ShowHud && !_config.AutoHideHudWhenIdle;
+
+        // Default auto-start ON on first launch
+        if (!_config.AutoStartInitialized)
+        {
+            SetAutoStartEnabled(true);
+            _config.AutoStartInitialized = true;
+            SaveConfig();
+        }
+    }
+
+    public int Run()
+    {
+        LoadAppIcons();
+        if (!RegisterWindowClasses())
+            return 1;
+
+        var (initW, initH) = _hudRenderer.GetPixelSize(GetEffectiveScale());
+        int screenW = GetSystemMetrics(SM_CXSCREEN);
+        int screenH = GetSystemMetrics(SM_CYSCREEN);
+
+        _hudX = _config.WindowX >= 0 && _config.WindowX < screenW - 60
+            ? _config.WindowX
+            : (screenW - initW) / 2;
+        _hudY = _config.WindowY >= 0 && _config.WindowY < screenH - 60
+            ? _config.WindowY
+            : Math.Max(40, screenH - initH - 72);
+
+        uint hudExStyle = (uint)(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        if (_config.AlwaysOnTop) hudExStyle |= (uint)WS_EX_TOPMOST;
+        if (_config.ClickThrough) hudExStyle |= (uint)WS_EX_TRANSPARENT;
+
+        uint hudStyle = WS_POPUP | (_hudVisible ? WS_VISIBLE : 0);
+        _hudHwnd = CreateWindowExW(
+            hudExStyle, HudClassName, "小双输入法", hudStyle,
+            _hudX, _hudY, initW, initH, 0, 0, _hInstance, 0);
+
+        if (_hudHwnd == 0) return 2;
+
+        // Candidate window (initially hidden)
+        uint candExStyle = (uint)(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST);
+        _candHwnd = CreateWindowExW(
+            candExStyle, CandClassName, "候选窗", WS_POPUP,
+            0, 0, 320, 76, 0, 0, _hInstance, 0);
+
+        uint detectedDpi = GetDpiForWindow(_hudHwnd);
+        if (detectedDpi > 0) _dpi = detectedDpi;
+
+        if (_config.WindowX < 0 || _config.WindowY < 0)
+        {
+            var (w, h) = _hudRenderer.GetPixelSize(GetEffectiveScale());
+            _hudX = Math.Max(0, (screenW - w) / 2);
+            _hudY = Math.Max(40, screenH - h - 72);
+        }
+
+        AddTrayIcon();
+        RegisterGlobalHotkeys();
+        InstallKeyboardHook();
+        RedrawHud();
+        CheckScheduledDictUpdate();
+
+        while (GetMessageW(out var msg, 0, 0, 0) > 0)
+        {
+            TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+
+        return 0;
+    }
+
+    private float GetEffectiveScale() => (_dpi / 96f) * (Math.Clamp(_config.ScalePercent, 60, 180) / 100f);
+
+    private void LoadAppIcons()
+    {
+        int lgW = GetSystemMetrics(SM_CXICON);
+        int lgH = GetSystemMetrics(SM_CYICON);
+        int smW = GetSystemMetrics(SM_CXSMICON);
+        int smH = GetSystemMetrics(SM_CYSMICON);
+
+        _hIconLarge = LoadImageW(_hInstance, IDI_APPLICATION, IMAGE_ICON, lgW, lgH, LR_DEFAULTCOLOR);
+        _hIconSmall = LoadImageW(_hInstance, IDI_APPLICATION, IMAGE_ICON, smW, smH, LR_DEFAULTCOLOR);
+        if (_hIconLarge == 0) _hIconLarge = LoadIconW(0, IDI_APPLICATION);
+        if (_hIconSmall == 0) _hIconSmall = _hIconLarge;
+
+        int traySize = Math.Max(32, smW * 2);
+        _hTrayIconCn = TrayIconGenerator.CreateStatusIcon("中", GdiPlus.Argb(255, 37, 99, 235), GdiPlus.Argb(255, 147, 197, 253), showAmberDot: false, traySize);
+        _hTrayIconCnYx = TrayIconGenerator.CreateStatusIcon("中", GdiPlus.Argb(255, 22, 138, 92), GdiPlus.Argb(255, 110, 231, 183), showAmberDot: true, traySize);
+        _hTrayIconEn = TrayIconGenerator.CreateStatusIcon("英", GdiPlus.Argb(255, 71, 85, 105), GdiPlus.Argb(255, 148, 163, 184), showAmberDot: false, traySize);
+        _hTrayIconOff = TrayIconGenerator.CreateStatusIcon("双", GdiPlus.Argb(255, 30, 41, 59), GdiPlus.Argb(255, 100, 116, 139), showAmberDot: false, traySize);
+    }
+
+    private nint GetCurrentTrayIcon()
+    {
+        if (!_config.ImeEnabled) return _hTrayIconOff != 0 ? _hTrayIconOff : _hIconSmall;
+        if (!_engine.IsChineseMode) return _hTrayIconEn != 0 ? _hTrayIconEn : _hIconSmall;
+        if (_engine.InputMode == InputMode.XiaoheYinXing) return _hTrayIconCnYx != 0 ? _hTrayIconCnYx : _hIconSmall;
+        return _hTrayIconCn != 0 ? _hTrayIconCn : _hIconSmall;
+    }
+
+    private bool RegisterWindowClasses()
+    {
+        fixed (char* hudCls = HudClassName)
+        fixed (char* candCls = CandClassName)
+        {
+            var wcHud = new WNDCLASSEXW
+            {
+                cbSize = (uint)sizeof(WNDCLASSEXW),
+                lpfnWndProc = &StaticHudWndProc,
+                hInstance = _hInstance,
+                hCursor = LoadCursorW(0, IDC_ARROW),
+                hIcon = _hIconLarge,
+                hIconSm = _hIconSmall,
+                lpszClassName = hudCls
+            };
+            var wcCand = new WNDCLASSEXW
+            {
+                cbSize = (uint)sizeof(WNDCLASSEXW),
+                lpfnWndProc = &StaticCandWndProc,
+                hInstance = _hInstance,
+                hCursor = LoadCursorW(0, IDC_ARROW),
+                lpszClassName = candCls
+            };
+            return RegisterClassExW(&wcHud) != 0 && RegisterClassExW(&wcCand) != 0;
+        }
+    }
+
+    private void AddTrayIcon()
+    {
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)sizeof(NOTIFYICONDATAW),
+            hWnd = _hudHwnd,
+            uID = TrayIconId,
+            uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage = WM_TRAYICON,
+            hIcon = GetCurrentTrayIcon()
+        };
+        WriteTip(&nid, BuildTrayTip());
+        _trayAdded = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+
+    private void UpdateTrayTip()
+    {
+        if (!_trayAdded) return;
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)sizeof(NOTIFYICONDATAW),
+            hWnd = _hudHwnd,
+            uID = TrayIconId,
+            uFlags = NIF_ICON | NIF_TIP,
+            hIcon = GetCurrentTrayIcon()
+        };
+        WriteTip(&nid, BuildTrayTip());
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    private string BuildTrayTip()
+    {
+        string mode = !_config.ImeEnabled
+            ? "已暂停"
+            : (!_engine.IsChineseMode
+                ? "英文"
+                : _engine.InputMode switch
+                {
+                    InputMode.QuanpinOnly => "全拼",
+                    InputMode.Wubi86 => "五笔86",
+                    InputMode.WubiAndPinyin => "五+拼",
+                    _ => "中文"
+                });
+        return $"小双输入法 [{mode}] - {_engine.ActiveScheme.Name} (词条:{_lexicon.TotalEntries + _lexicon.WubiEntries:N0})";
+    }
+
+    private static void WriteTip(NOTIFYICONDATAW* nid, string text)
+    {
+        int len = Math.Min(text.Length, 127);
+        for (int i = 0; i < len; i++) nid->szTip[i] = text[i];
+        nid->szTip[len] = '\0';
+    }
+
+    private void RemoveTrayIcon()
+    {
+        if (!_trayAdded) return;
+        var nid = new NOTIFYICONDATAW { cbSize = (uint)sizeof(NOTIFYICONDATAW), hWnd = _hudHwnd, uID = TrayIconId };
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        _trayAdded = false;
+    }
+
+    private void RegisterGlobalHotkeys()
+    {
+        RegisterHotKey(_hudHwnd, HotkeyToggleHud, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+        RegisterHotKey(_hudHwnd, HotkeyToggleClickThrough, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'T');
+        RegisterHotKey(_hudHwnd, HotkeyToggleImeCn, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+    }
+
+    private void UnregisterGlobalHotkeys()
+    {
+        UnregisterHotKey(_hudHwnd, HotkeyToggleHud);
+        UnregisterHotKey(_hudHwnd, HotkeyToggleClickThrough);
+        UnregisterHotKey(_hudHwnd, HotkeyToggleImeCn);
+    }
+
+    private void InstallKeyboardHook()
+    {
+        if (_hHook == 0)
+            _hHook = SetWindowsHookExW(WH_KEYBOARD_LL, &StaticKeyboardHookProc, _hInstance, 0);
+    }
+
+    private void UninstallKeyboardHook()
+    {
+        if (_hHook != 0)
+        {
+            UnhookWindowsHookEx(_hHook);
+            _hHook = 0;
+        }
+    }
+
+    private void RedrawHud()
+    {
+        if (_hudHwnd == 0 || !_hudVisible) return;
+        _hudRenderer.RenderToLayeredWindow(
+            _hudHwnd, _hudX, _hudY, GetEffectiveScale(), _config.Opacity,
+            _engine.ActiveScheme, _schemes, _pressedKeys,
+            _config.ClickThrough, _config.LiveHighlight,
+            _config.ImeEnabled, _engine.IsChineseMode, _config.ShowShapeHintsOnHud,
+            _engine.InputMode);
+    }
+
+    private void RefreshCandidateWindow()
+    {
+        if (_candHwnd == 0) return;
+
+        var state = _engine.GetViewState();
+        bool shouldShow = _config.ImeEnabled && _engine.IsChineseMode &&
+                          (state.RawInput.Length > 0 || (state.IsAssociationMode && state.Candidates.Count > 0));
+
+        if (!shouldShow)
+        {
+            if (_candVisible)
+            {
+                ShowWindow(_candHwnd, SW_HIDE);
+                _candVisible = false;
+            }
+            return;
+        }
+
+        float scale = _dpi / 96f;
+        bool showShape = _config.ShowShapeHintsOnHud || _engine.InputMode == InputMode.XiaoheYinXing;
+        var (w, h) = _candRenderer.Measure(state, scale, showShape);
+        var (cx, cy) = GetCandidateAnchorPosition(w, h);
+
+        if (!_candVisible)
+        {
+            ShowWindow(_candHwnd, SW_SHOWNOACTIVATE);
+            _candVisible = true;
+        }
+
+        _candRenderer.RenderToLayeredWindow(_candHwnd, cx, cy, scale, state, showShape);
+    }
+
+    private (int x, int y) GetCandidateAnchorPosition(int candW, int candH)
+    {
+        int screenW = GetSystemMetrics(SM_CXSCREEN);
+        int screenH = GetSystemMetrics(SM_CYSCREEN);
+        int x = -1, y = -1;
+
+        // Try Win32 caret position from foreground GUI thread
+        nint fg = GetForegroundWindow();
+        if (fg != 0)
+        {
+            uint tid = GetWindowThreadProcessId(fg, out _);
+            var gti = new GUITHREADINFO { cbSize = (uint)sizeof(GUITHREADINFO) };
+            if (GetGUIThreadInfo(tid, ref gti) && gti.hwndCaret != 0)
+            {
+                var pt = new POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Bottom + 6 };
+                if (ClientToScreen(gti.hwndCaret, ref pt) && (pt.X > 0 || pt.Y > 0))
+                {
+                    x = pt.X;
+                    y = pt.Y;
+                }
+            }
+        }
+
+        // Fallback: above Keyboard HUD if visible, otherwise near cursor
+        if (x < 0 || y < 0)
+        {
+            if (_hudVisible)
+            {
+                x = _hudX + 16;
+                y = _hudY - candH - 10;
+            }
+            else if (GetCursorPos(out var cur))
+            {
+                x = cur.X + 14;
+                y = cur.Y + 22;
+            }
+            else
+            {
+                x = (screenW - candW) / 2;
+                y = screenH - candH - 120;
+            }
+        }
+
+        x = Math.Clamp(x, 8, Math.Max(8, screenW - candW - 8));
+        if (y + candH > screenH - 40) y = Math.Max(8, y - candH - 36);
+        y = Math.Clamp(y, 8, Math.Max(8, screenH - candH - 8));
+        return (x, y);
+    }
+
+    private void SelectScheme(string schemeId)
+    {
+        var found = _schemes.FirstOrDefault(s => s.Id.Equals(schemeId, StringComparison.OrdinalIgnoreCase));
+        if (found is null) return;
+        _engine.ActiveScheme = found;
+        if (found.Id.Equals("xiaohe_yx", StringComparison.OrdinalIgnoreCase))
+        {
+            _engine.InputMode = InputMode.XiaoheYinXing;
+            _config.InputMode = InputMode.XiaoheYinXing;
+        }
+        else if (_engine.InputMode is InputMode.XiaoheYinXing or InputMode.QuanpinOnly or InputMode.Wubi86 or InputMode.WubiAndPinyin)
+        {
+            _engine.InputMode = InputMode.HybridShuangpinAndQuanpin;
+            _config.InputMode = InputMode.HybridShuangpinAndQuanpin;
+        }
+
+        _engine.Clear();
+        UpdateTrayTip();
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+    }
+
+    private void ToggleImeChinese()
+    {
+        if (!_config.ImeEnabled)
+        {
+            _config.ImeEnabled = true;
+            _engine.IsChineseMode = true;
+        }
+        else
+        {
+            _engine.IsChineseMode = !_engine.IsChineseMode;
+        }
+        _engine.Clear();
+        UpdateTrayTip();
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+    }
+
+    private void SyncHudVisibilityForTyping()
+    {
+        if (_hudHwnd == 0) return;
+
+        // Master switch OFF -> always stay hidden
+        if (!_config.ShowHud)
+        {
+            KillTimer(_hudHwnd, TimerAutoHideHud);
+            if (_hudVisible)
+            {
+                _hudVisible = false;
+                ShowWindow(_hudHwnd, SW_HIDE);
+            }
+            return;
+        }
+
+        // Always-show mode -> always stay visible
+        if (!_config.AutoHideHudWhenIdle)
+        {
+            KillTimer(_hudHwnd, TimerAutoHideHud);
+            if (!_hudVisible)
+            {
+                _hudVisible = true;
+                ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
+                RedrawHud();
+            }
+            return;
+        }
+
+        // Auto-hide-when-idle mode
+        if (_engine.HasActiveComposition)
+        {
+            KillTimer(_hudHwnd, TimerAutoHideHud);
+            if (!_hudVisible)
+            {
+                _hudVisible = true;
+                ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
+                RedrawHud();
+            }
+        }
+        else if (_hudVisible && !_isDragging)
+        {
+            SetTimer(_hudHwnd, TimerAutoHideHud, AutoHideDelayMs, 0);
+        }
+    }
+
+    private void ToggleAutoHideHud()
+    {
+        _config.AutoHideHudWhenIdle = !_config.AutoHideHudWhenIdle;
+        KillTimer(_hudHwnd, TimerAutoHideHud);
+        if (_config.ShowHud)
+        {
+            if (_config.AutoHideHudWhenIdle)
+            {
+                if (!_engine.HasActiveComposition && _hudVisible)
+                {
+                    _hudVisible = false;
+                    ShowWindow(_hudHwnd, SW_HIDE);
+                }
+            }
+            else if (!_hudVisible)
+            {
+                _hudVisible = true;
+                ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
+                RedrawHud();
+            }
+        }
+        SaveConfig();
+    }
+
+    private void ToggleHudVisible()
+    {
+        KillTimer(_hudHwnd, TimerAutoHideHud);
+        _config.ShowHud = !_config.ShowHud;
+        if (_config.ShowHud)
+        {
+            _hudVisible = true;
+            ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
+            RedrawHud();
+            if (_config.AutoHideHudWhenIdle && !_engine.HasActiveComposition)
+                SetTimer(_hudHwnd, TimerAutoHideHud, AutoHideDelayMs * 2, 0);
+        }
+        else
+        {
+            _hudVisible = false;
+            ShowWindow(_hudHwnd, SW_HIDE);
+        }
+        SaveConfig();
+        _settingsWindow.RedrawIfVisible();
+    }
+
+    private void ToggleClickThrough()
+    {
+        _config.ClickThrough = !_config.ClickThrough;
+        nint ex = GetWindowLongPtrW(_hudHwnd, GWL_EXSTYLE);
+        ex = _config.ClickThrough ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+        SetWindowLongPtrW(_hudHwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(_hudHwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SaveConfig();
+        RedrawHud();
+    }
+
+    private void ToggleAlwaysOnTop()
+    {
+        _config.AlwaysOnTop = !_config.AlwaysOnTop;
+        SetWindowPos(_hudHwnd, _config.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SaveConfig();
+    }
+
+    private void ShowImportRuleDialog()
+    {
+        string? filePath = ShowOpenDialog("选择双拼规则文件 (.json)", "JSON 规则文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0", _schemesDir);
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+
+        try
+        {
+            var imported = SchemeCatalog.ImportFile(filePath, _schemesDir);
+            int idx = _schemes.FindIndex(s => s.Id.Equals(imported.Id, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0 && !_schemes[idx].IsBuiltIn) _schemes[idx] = imported;
+            else _schemes.Add(imported);
+            SelectScheme(imported.Id);
+            MessageBoxW(_hudHwnd, $"已成功导入并切换到方案：{imported.Name}", "导入成功", MB_OK | MB_ICONINFORMATION);
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(_hudHwnd, $"导入规则失败：\n{ex.Message}", "导入失败", MB_OK | MB_ICONERROR);
+        }
+    }
+
+    private void CheckScheduledDictUpdate()
+    {
+        if (!_config.AutoUpdateDicts) return;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long intervalSec = Math.Max(1, _config.AutoUpdateIntervalDays) * 86400L;
+        if (_config.LastDictUpdateUtc > 0 && (now - _config.LastDictUpdateUtc) < intervalSec)
+            return;
+
+        // If dicts already exist and this is the first launch, stamp today so we update after 7 days
+        if (_config.LastDictUpdateUtc == 0 && _lexicon.LoadedExternalFiles > 0)
+        {
+            _config.LastDictUpdateUtc = now;
+            SaveConfig();
+            return;
+        }
+
+        TriggerDictUpdate(silent: true);
+    }
+
+    private void TriggerDictUpdate(bool silent)
+    {
+        if (_isUpdatingDict)
+        {
+            if (!silent)
+                MessageBoxW(_hudHwnd, "词库正在后台更新中，请稍候...", "词库更新", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+
+        _isUpdatingDict = true;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var res = LexiconUpdater.UpdateRimeIceAsync(_dictsDir).GetAwaiter().GetResult();
+                if (res.Success)
+                {
+                    int added = _lexicon.LoadDirectory(_dictsDir);
+                    _config.LastDictUpdateUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    SaveConfig();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    UpdateTrayTip();
+                    if (!silent)
+                        MessageBoxW(_hudHwnd, $"{res.Message}\n新增词条：{added:N0}\n当前总词条：{_lexicon.TotalEntries:N0}", "词库更新完成", MB_OK | MB_ICONINFORMATION);
+                }
+                else if (!silent)
+                {
+                    MessageBoxW(_hudHwnd, $"词库更新失败：\n{res.Message}", "词库更新失败", MB_OK | MB_ICONERROR);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!silent)
+                    MessageBoxW(_hudHwnd, $"词库更新异常：\n{ex.Message}", "词库更新失败", MB_OK | MB_ICONERROR);
+            }
+            finally
+            {
+                _isUpdatingDict = false;
+            }
+        });
+    }
+
+    private void AutoSaveUserDictIfNeeded()
+    {
+        if (_lexicon.UnsavedLearningOps >= 4)
+        {
+            _lexicon.SaveUserDict(_userDictPath);
+        }
+    }
+
+    private void ShowImportDictDialog()
+    {
+        string filter = "词库文件 (*.scel;*.yaml;*.txt)\0*.scel;*.yaml;*.yml;*.txt;*.tsv\0搜狗细胞词库 (*.scel)\0*.scel\0Rime/雾凇词库 (*.yaml)\0*.yaml;*.yml\0所有文件 (*.*)\0*.*\0\0";
+        string? filePath = ShowOpenDialog("导入外部词库（支持搜狗 .scel / 雾凇 .dict.yaml / .txt）", filter, _dictsDir);
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+
+        try
+        {
+            string dest = Path.Combine(_dictsDir, Path.GetFileName(filePath));
+            if (!Path.GetFullPath(filePath).Equals(Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+                File.Copy(filePath, dest, overwrite: true);
+
+            int total = _lexicon.LoadDirectory(_dictsDir);
+            UpdateTrayTip();
+            _settingsWindow.RedrawIfVisible();
+            MessageBoxW(_hudHwnd, $"词库导入完成并已更新二进制高速缓存！\n当前总词条：{total:N0}", "导入成功", MB_OK | MB_ICONINFORMATION);
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(_hudHwnd, $"词库导入失败：\n{ex.Message}", "导入失败", MB_OK | MB_ICONERROR);
+        }
+    }
+
+    private void ShowExportTemplateDialog()
+    {
+        string defaultName = $"{_engine.ActiveScheme.Id}_custom.json";
+        string? filePath = ShowSaveJsonDialog("导出双拼规则模板 (.json)", defaultName);
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+
+        try
+        {
+            SchemeCatalog.ExportTemplate(filePath, _engine.ActiveScheme);
+            MessageBoxW(_hudHwnd, $"已导出规则模板到：\n{filePath}", "导出成功", MB_OK | MB_ICONINFORMATION);
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(_hudHwnd, $"导出失败：\n{ex.Message}", "导出失败", MB_OK | MB_ICONERROR);
+        }
+    }
+
+    private string? ShowOpenDialog(string title, string filter, string initDir)
+    {
+        char[] fileBuf = new char[1024];
+        fixed (char* pFile = fileBuf)
+        fixed (char* pFilter = filter)
+        fixed (char* pTitle = title)
+        fixed (char* pInitDir = initDir)
+        {
+            var ofn = new OPENFILENAMEW
+            {
+                lStructSize = (uint)sizeof(OPENFILENAMEW),
+                hwndOwner = _hudHwnd,
+                lpstrFilter = pFilter,
+                nFilterIndex = 1,
+                lpstrFile = pFile,
+                nMaxFile = (uint)fileBuf.Length,
+                lpstrInitialDir = pInitDir,
+                lpstrTitle = pTitle,
+                Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+            };
+            return GetOpenFileNameW(&ofn) ? new string(pFile) : null;
+        }
+    }
+
+    private string? ShowSaveJsonDialog(string title, string defaultFileName)
+    {
+        char[] fileBuf = new char[1024];
+        defaultFileName.CopyTo(0, fileBuf, 0, Math.Min(defaultFileName.Length, fileBuf.Length - 1));
+        string filter = "JSON 规则文件 (*.json)\0*.json\0\0";
+        string defExt = "json";
+        fixed (char* pFile = fileBuf)
+        fixed (char* pFilter = filter)
+        fixed (char* pTitle = title)
+        fixed (char* pDefExt = defExt)
+        fixed (char* pInitDir = _schemesDir)
+        {
+            var ofn = new OPENFILENAMEW
+            {
+                lStructSize = (uint)sizeof(OPENFILENAMEW),
+                hwndOwner = _hudHwnd,
+                lpstrFilter = pFilter,
+                nFilterIndex = 1,
+                lpstrFile = pFile,
+                nMaxFile = (uint)fileBuf.Length,
+                lpstrInitialDir = pInitDir,
+                lpstrTitle = pTitle,
+                lpstrDefExt = pDefExt,
+                Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+            };
+            return GetSaveFileNameW(&ofn) ? new string(pFile) : null;
+        }
+    }
+
+    private void ShowContextMenu(int screenX, int screenY)
+    {
+        nint menu = CreatePopupMenu();
+        try
+        {
+            string cnLabel = !_config.ImeEnabled
+                ? "启用中文输入 (当前已暂停)"
+                : (_engine.IsChineseMode ? "切换为英文输入 (左Shift)" : "切换为中文输入 (左Shift)");
+
+            AppendMenuW(menu, MF_STRING, CmdToggleImeEnabled, cnLabel);
+            AppendMenuW(menu, MF_STRING | (_config.ShowHud ? MF_CHECKED : MF_UNCHECKED), CmdToggleHudVisible, "开启键盘提示 (Ctrl+Alt+P)");
+            AppendMenuW(menu, MF_SEPARATOR, 0, null);
+            AppendMenuW(menu, MF_STRING, CmdOpenSettings, "打开设置中心...");
+            AppendMenuW(menu, MF_SEPARATOR, 0, null);
+            AppendMenuW(menu, MF_STRING, CmdExit, "退出小双输入法");
+
+            SetForegroundWindow(_hudHwnd);
+            uint cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, screenX, screenY, _hudHwnd, 0);
+            PostMessageW(_hudHwnd, 0, 0, 0);
+            if (cmd != 0) HandleCommand(cmd);
+        }
+        finally
+        {
+            DestroyMenu(menu);
+        }
+    }
+
+    private void HandleCommand(uint cmd)
+    {
+        if (cmd >= CmdSchemeBase && cmd < CmdSchemeBase + (uint)_schemes.Count)
+        {
+            SelectScheme(_schemes[(int)(cmd - CmdSchemeBase)].Id);
+            return;
+        }
+        if (cmd >= CmdModeBase && cmd < CmdModeBase + (uint)InputModes.Length)
+        {
+            _engine.InputMode = InputModes[cmd - CmdModeBase].Mode;
+            _config.InputMode = _engine.InputMode;
+            _engine.Clear();
+            UpdateTrayTip();
+            SaveConfig();
+            RefreshCandidateWindow();
+            return;
+        }
+        if (cmd >= CmdOpacityBase && cmd < CmdOpacityBase + (uint)OpacityPresets.Length)
+        {
+            _config.Opacity = OpacityPresets[cmd - CmdOpacityBase].Alpha;
+            SaveConfig();
+            RedrawHud();
+            return;
+        }
+        if (cmd >= CmdScaleBase && cmd < CmdScaleBase + (uint)ScalePresets.Length)
+        {
+            _config.ScalePercent = ScalePresets[cmd - CmdScaleBase];
+            SaveConfig();
+            RedrawHud();
+            return;
+        }
+
+        switch (cmd)
+        {
+            case CmdOpenSettings:
+                _settingsWindow.Show();
+                break;
+            case CmdToggleImeEnabled:
+                ToggleImeChinese();
+                break;
+            case CmdImportDict: ShowImportDictDialog(); break;
+            case CmdUpdateDictNow: TriggerDictUpdate(silent: false); break;
+            case CmdToggleAutoUpdateDict:
+                _config.AutoUpdateDicts = !_config.AutoUpdateDicts;
+                SaveConfig();
+                break;
+            case CmdImportRule: ShowImportRuleDialog(); break;
+            case CmdExportTemplate: ShowExportTemplateDialog(); break;
+            case CmdToggleAutoStart:
+                SetAutoStartEnabled(!IsAutoStartEnabled());
+                break;
+            case CmdToggleAutoHideHud: ToggleAutoHideHud(); break;
+            case CmdToggleShapeHints:
+                _config.ShowShapeHintsOnHud = !_config.ShowShapeHintsOnHud;
+                SaveConfig();
+                RedrawHud();
+                break;
+            case CmdToggleTopMost: ToggleAlwaysOnTop(); break;
+            case CmdToggleClickThrough: ToggleClickThrough(); break;
+            case CmdToggleLiveHighlight:
+                _config.LiveHighlight = !_config.LiveHighlight;
+                if (!_config.LiveHighlight) _pressedKeys.Clear();
+                SaveConfig();
+                RedrawHud();
+                break;
+            case CmdToggleHudVisible: ToggleHudVisible(); break;
+            case CmdExit: DestroyWindow(_hudHwnd); break;
+        }
+    }
+
+    private nint HandleHudWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
+    {
+        switch (msg)
+        {
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+
+            case WM_LBUTTONDOWN:
+            {
+                int cx = GET_X_LPARAM(lParam);
+                int cy = GET_Y_LPARAM(lParam);
+                foreach (var hit in _hudRenderer.HitRegions)
+                {
+                    if (!hit.Contains(cx, cy)) continue;
+                    switch (hit.Kind)
+                    {
+                        case HudHitKind.SelectScheme when hit.Payload is not null:
+                            SelectScheme(hit.Payload); return 0;
+                        case HudHitKind.SelectQuanpinOnly:
+                            SetInputModeFromSettings(InputMode.QuanpinOnly);
+                            return 0;
+                        case HudHitKind.SelectWubi86:
+                            SetInputModeFromSettings(InputMode.Wubi86);
+                            return 0;
+                        case HudHitKind.OpenSettings:
+                            _settingsWindow.Show();
+                            return 0;
+                        case HudHitKind.ImportRule:
+                            ShowImportRuleDialog(); return 0;
+                        case HudHitKind.ToggleImeChinese:
+                            ToggleImeChinese(); return 0;
+                        case HudHitKind.ToggleClickThrough:
+                            ToggleClickThrough(); return 0;
+                        case HudHitKind.HideWindow:
+                            ToggleHudVisible(); return 0;
+                    }
+                }
+                if (GetCursorPos(out var pt))
+                {
+                    _isDragging = true;
+                    _dragOffsetX = pt.X - _hudX;
+                    _dragOffsetY = pt.Y - _hudY;
+                    SetCapture(hwnd);
+                }
+                return 0;
+            }
+
+            case WM_MOUSEMOVE:
+                if (_isDragging && GetCursorPos(out var ptMove))
+                {
+                    _hudX = ptMove.X - _dragOffsetX;
+                    _hudY = ptMove.Y - _dragOffsetY;
+                    SetWindowPos(hwnd, 0, _hudX, _hudY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                return 0;
+
+            case WM_LBUTTONUP:
+                if (_isDragging)
+                {
+                    _isDragging = false;
+                    ReleaseCapture();
+                    SaveConfig();
+                }
+                return 0;
+
+            case WM_RBUTTONUP:
+                if (GetCursorPos(out var ptR)) ShowContextMenu(ptR.X, ptR.Y);
+                return 0;
+
+            case WM_MOUSEWHEEL:
+            {
+                short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                _config.Opacity = (byte)Math.Clamp(_config.Opacity + (delta > 0 ? 15 : -15), 75, 255);
+                SaveConfig();
+                RedrawHud();
+                return 0;
+            }
+
+            case WM_SETCURSOR:
+                if (GetCursorPos(out var ptCur) && ScreenToClient(hwnd, ref ptCur))
+                {
+                    bool over = _hudRenderer.HitRegions.Any(r => r.Contains(ptCur.X, ptCur.Y));
+                    SetCursor(LoadCursorW(0, over ? IDC_HAND : IDC_ARROW));
+                    return 1;
+                }
+                break;
+
+            case WM_DPICHANGED:
+                _dpi = (uint)(wParam & 0xFFFF);
+                RedrawHud();
+                RefreshCandidateWindow();
+                return 0;
+
+            case WM_HOTKEY:
+            {
+                int id = (int)wParam;
+                if (id == HotkeyToggleHud) ToggleHudVisible();
+                else if (id == HotkeyToggleClickThrough) ToggleClickThrough();
+                else if (id == HotkeyToggleImeCn) ToggleImeChinese();
+                return 0;
+            }
+
+            case WM_TRAYICON:
+            {
+                uint trayMsg = (uint)(lParam & 0xFFFF);
+                if (trayMsg == WM_LBUTTONUP) ToggleImeChinese();
+                else if (trayMsg == WM_RBUTTONUP && GetCursorPos(out var ptTray)) ShowContextMenu(ptTray.X, ptTray.Y);
+                return 0;
+            }
+
+            case WM_TIMER:
+                if (wParam == TimerAutoHideHud)
+                {
+                    KillTimer(hwnd, TimerAutoHideHud);
+                    if (_config.AutoHideHudWhenIdle && !_engine.HasActiveComposition && !_isDragging && _hudVisible)
+                    {
+                        _hudVisible = false;
+                        ShowWindow(_hudHwnd, SW_HIDE);
+                    }
+                }
+                return 0;
+
+            case WM_REFRESH_UI:
+                AutoSaveUserDictIfNeeded();
+                SyncHudVisibilityForTyping();
+                RedrawHud();
+                RefreshCandidateWindow();
+                return 0;
+
+            case WM_DESTROY:
+                SaveConfig();
+                _lexicon.SaveUserDict(_userDictPath);
+                UninstallKeyboardHook();
+                UnregisterGlobalHotkeys();
+                RemoveTrayIcon();
+                if (_candHwnd != 0) DestroyWindow(_candHwnd);
+                PostQuitMessage(0);
+                return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private nint HandleCandWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
+    {
+        switch (msg)
+        {
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+
+            case WM_LBUTTONDOWN:
+            {
+                int cx = GET_X_LPARAM(lParam);
+                int cy = GET_Y_LPARAM(lParam);
+                foreach (var (bounds, idx) in _candRenderer.CandidateHits)
+                {
+                    if (cx >= bounds.X && cx <= bounds.X + bounds.Width &&
+                        cy >= bounds.Y && cy <= bounds.Y + bounds.Height)
+                    {
+                        string? text = _engine.SelectCandidate(idx);
+                        if (!string.IsNullOrEmpty(text)) SendUnicodeText(text);
+                        RefreshCandidateWindow();
+                        return 0;
+                    }
+                }
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private nint HandleKeyboardHook(int nCode, nuint wParam, nint lParam)
+    {
+        if (nCode < 0) return CallNextHookEx(_hHook, nCode, wParam, lParam);
+
+        var kb = *(KBDLLHOOKSTRUCT*)lParam;
+        if ((kb.flags & LLKHF_INJECTED) != 0)
+            return CallNextHookEx(_hHook, nCode, wParam, lParam);
+
+        bool isDown = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+        bool isUp = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+
+        // 1. Live keyboard HUD highlight
+        string? keyLabel = VkToHudKeyLabel(kb.vkCode);
+        if (keyLabel is not null && _config.LiveHighlight && (_hudVisible || _config.AutoHideHudWhenIdle))
+        {
+            bool changed = isDown ? _pressedKeys.Add(keyLabel) : (isUp && _pressedKeys.Remove(keyLabel));
+            if (changed && _hudHwnd != 0 && _hudVisible)
+                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+        }
+
+        // 2. Solo Left-Shift tap toggles CN/EN mode
+        if (_config.ImeEnabled)
+        {
+            if (kb.vkCode == VK_LSHIFT)
+            {
+                if (isDown)
+                    _lShiftDownAlone = true;
+                else if (isUp && _lShiftDownAlone)
+                {
+                    _lShiftDownAlone = false;
+                    if (_engine.HasActiveComposition)
+                    {
+                        string? raw = _engine.CommitRawEnglish();
+                        if (!string.IsNullOrEmpty(raw)) SendUnicodeText(raw);
+                    }
+                    _engine.IsChineseMode = !_engine.IsChineseMode;
+                    _engine.Clear();
+                    UpdateTrayTip();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                }
+                return CallNextHookEx(_hHook, nCode, wParam, lParam);
+            }
+            else if (isDown)
+            {
+                _lShiftDownAlone = false;
+            }
+        }
+
+        // 3. Global IME key interception
+        if (!_config.ImeEnabled || !_engine.IsChineseMode || !isDown)
+            return CallNextHookEx(_hHook, nCode, wParam, lParam);
+
+        // Never intercept when Ctrl, Alt, Win, Shift, or CapsLock is active
+        if (IsKeyDown(VK_CONTROL) || IsKeyDown(VK_MENU) || IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN))
+            return CallNextHookEx(_hHook, nCode, wParam, lParam);
+
+        bool shiftDown = IsKeyDown(VK_SHIFT);
+        bool capsOn = IsCapsLockOn();
+
+        // Letter keys a-z
+        if (kb.vkCode >= 'A' && kb.vkCode <= 'Z' && !shiftDown && !capsOn)
+        {
+            _engine.ProcessChar((char)('a' + (kb.vkCode - 'A')));
+            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            return 1; // swallow key
+        }
+
+        // Semicolon key for Microsoft Shuangpin (ing) while composing
+        if (kb.vkCode == VK_OEM_1 && !shiftDown && _engine.ActiveScheme.ShowSemicolonKey && _engine.HasActiveComposition)
+        {
+            _engine.ProcessChar(';');
+            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            return 1;
+        }
+
+        var viewState = _engine.GetViewState();
+
+        // Association mode quick digit selection (1-5)
+        if (viewState.IsAssociationMode && viewState.Candidates.Count > 0)
+        {
+            if (kb.vkCode >= '1' && kb.vkCode <= '9' && !shiftDown)
+            {
+                int idx = (int)(kb.vkCode - '1');
+                if (idx < viewState.Candidates.Count)
+                {
+                    string? committed = _engine.SelectCandidate(idx);
+                    if (!string.IsNullOrEmpty(committed)) SendUnicodeText(committed);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                }
+            }
+            // Any other key dismisses association and passes through
+            _engine.DismissAssociation();
+            PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+            return CallNextHookEx(_hHook, nCode, wParam, lParam);
+        }
+
+        // Active composition controls
+        if (_engine.HasActiveComposition)
+        {
+            if (kb.vkCode >= '1' && kb.vkCode <= '9' && !shiftDown)
+            {
+                int idx = (int)(kb.vkCode - '1');
+                string? committed = _engine.SelectCandidate(idx);
+                if (!string.IsNullOrEmpty(committed)) SendUnicodeText(committed);
+                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                return 1;
+            }
+
+            switch ((int)kb.vkCode)
+            {
+                case VK_SPACE:
+                {
+                    string? committed = _engine.CommitHighlighted() ?? _engine.CommitRawEnglish();
+                    if (!string.IsNullOrEmpty(committed)) SendUnicodeText(committed);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                }
+                case VK_RETURN:
+                {
+                    string? raw = _engine.CommitRawEnglish();
+                    if (!string.IsNullOrEmpty(raw)) SendUnicodeText(raw);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                }
+                case VK_BACK:
+                    _engine.Backspace();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                case VK_ESCAPE:
+                    _engine.Clear();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                case VK_OEM_MINUS or VK_OEM_COMMA or VK_OEM_4 or VK_PRIOR:
+                    _engine.PrevPage();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                case VK_OEM_PLUS or VK_OEM_PERIOD or VK_OEM_6 or VK_NEXT:
+                    _engine.NextPage();
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                case VK_LEFT or VK_UP:
+                    _engine.MoveHighlight(-1);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+                case VK_RIGHT or VK_DOWN:
+                    _engine.MoveHighlight(1);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    return 1;
+            }
+        }
+
+        return CallNextHookEx(_hHook, nCode, wParam, lParam);
+    }
+
+    private static string? VkToHudKeyLabel(uint vkCode)
+    {
+        if (vkCode >= 'A' && vkCode <= 'Z') return ((char)vkCode).ToString();
+        if (vkCode == VK_OEM_1) return ";";
+        return null;
+    }
+
+    private AppConfig LoadConfig()
+    {
+        if (!File.Exists(_configPath)) return new AppConfig();
+        try
+        {
+            return JsonSerializer.Deserialize(File.ReadAllText(_configPath), CoreJsonContext.Default.AppConfig) ?? new AppConfig();
+        }
+        catch { return new AppConfig(); }
+    }
+
+    private void SaveConfig()
+    {
+        try
+        {
+            _config.ActiveSchemeId = _engine.ActiveScheme.Id;
+            _config.InputMode = _engine.InputMode;
+            _config.WindowX = _hudX;
+            _config.WindowY = _hudY;
+            File.WriteAllText(_configPath, JsonSerializer.Serialize(_config, CoreJsonContext.Default.AppConfig));
+        }
+        catch { }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint StaticHudWndProc(nint hwnd, uint msg, nuint wParam, nint lParam) =>
+        _instance is not null ? _instance.HandleHudWndProc(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint StaticCandWndProc(nint hwnd, uint msg, nuint wParam, nint lParam) =>
+        _instance is not null ? _instance.HandleCandWndProc(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint StaticKeyboardHookProc(int nCode, nuint wParam, nint lParam) =>
+        _instance is not null ? _instance.HandleKeyboardHook(nCode, wParam, lParam) : CallNextHookEx(0, nCode, wParam, lParam);
+
+    public void SetInputModeFromSettings(InputMode mode)
+    {
+        bool needsWubi = mode is InputMode.Wubi86 or InputMode.WubiAndPinyin;
+        if (needsWubi) _lexicon.EnsureWubiLoaded();
+        else _lexicon.UnloadWubi();
+
+        _engine.InputMode = mode;
+        _config.InputMode = mode;
+        _engine.Clear();
+        UpdateTrayTip();
+        SaveConfig();
+        RedrawHud();
+        RefreshCandidateWindow();
+    }
+
+    public void SelectSchemeFromSettings(string id) => SelectScheme(id);
+    public void ToggleShowHudFromSettings() => ToggleHudVisible();
+    public void ToggleAutoHideHudFromSettings() => ToggleAutoHideHud();
+    public void ToggleShapeHintsFromSettings() { _config.ShowShapeHintsOnHud = !_config.ShowShapeHintsOnHud; SaveConfig(); RedrawHud(); }
+    public void ToggleTopMostFromSettings() => ToggleAlwaysOnTop();
+    public void ToggleClickThroughFromSettings() => ToggleClickThrough();
+    public void ToggleLiveHighlightFromSettings() { _config.LiveHighlight = !_config.LiveHighlight; if (!_config.LiveHighlight) _pressedKeys.Clear(); SaveConfig(); RedrawHud(); }
+    public void SetOpacityFromSettings(byte alpha) { _config.Opacity = alpha; SaveConfig(); RedrawHud(); }
+    public void SetScaleFromSettings(int pct) { _config.ScalePercent = pct; SaveConfig(); RedrawHud(); }
+    public void ToggleAutoUpdateFromSettings() { _config.AutoUpdateDicts = !_config.AutoUpdateDicts; SaveConfig(); }
+    public void TriggerDictUpdateFromSettings() => TriggerDictUpdate(silent: false);
+    public void ShowImportDictFromSettings() => ShowImportDictDialog();
+    public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
+    public void ShowExportRuleFromSettings() => ShowExportTemplateDialog();
+    public void ToggleImeEnabledFromSettings() { _config.ImeEnabled = !_config.ImeEnabled; _engine.Clear(); UpdateTrayTip(); SaveConfig(); RedrawHud(); RefreshCandidateWindow(); }
+
+    public void Dispose()
+    {
+        UninstallKeyboardHook();
+        RemoveTrayIcon();
+        if (_hTrayIconCn != 0) DestroyIcon(_hTrayIconCn);
+        if (_hTrayIconCnYx != 0) DestroyIcon(_hTrayIconCnYx);
+        if (_hTrayIconEn != 0) DestroyIcon(_hTrayIconEn);
+        if (_hTrayIconOff != 0) DestroyIcon(_hTrayIconOff);
+        _settingsWindow.Dispose();
+        _hudRenderer.Dispose();
+        _candRenderer.Dispose();
+        _lexicon.Dispose();
+    }
+}

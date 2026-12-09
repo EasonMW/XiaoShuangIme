@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ShuangpinIme.Core/ShuangpinIme.Core.csproj" />
+    <Project Path="src/ShuangpinIme.NativeLib/ShuangpinIme.NativeLib.csproj" />
+    <Project Path="src/ShuangpinIme.Windows/ShuangpinIme.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ShuangpinIme.Core.Tests/ShuangpinIme.Core.Tests.csproj" />
+  </Folder>
+</Solution>
