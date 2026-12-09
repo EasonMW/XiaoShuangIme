@@ -502,6 +502,9 @@ internal static unsafe partial class Win32
     [LibraryImport("user32.dll")]
     public static partial nint GetForegroundWindow();
 
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint RegisterWindowMessageW(string name);
+
     [LibraryImport("user32.dll")]
     public static partial int GetClassNameW(nint hwnd, char* className, int maxCount);
 

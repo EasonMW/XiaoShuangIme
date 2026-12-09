@@ -36,7 +36,9 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private const nuint TimerAppUpdate = 103;
     private const nuint TimerSystemIme = 104;
     private const nuint TimerSystemImeSwitch = 105;
+    private const nuint TimerTrayRetry = 106;
     private const uint AutoHideDelayMs = 1800;
+    private const uint TrayRetryMs = 2000;
     private const uint HourMs = 60 * 60 * 1000;
     private const uint AppUpdateCheckIntervalMs = 24 * HourMs;
 
@@ -85,6 +87,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private static ImeHostApp? _instance;
 
     private readonly nint _hInstance;
+    private readonly uint _taskbarCreatedMessage;
     private readonly string _baseDir;
     private readonly string _schemesDir;
     private readonly string _dictsDir;
@@ -157,6 +160,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     {
         _instance = this;
         _hInstance = GetModuleHandleW(null);
+        _taskbarCreatedMessage = RegisterWindowMessageW("TaskbarCreated");
         _baseDir = AppContext.BaseDirectory;
         _schemesDir = Path.Combine(_baseDir, "schemes");
         _dictsDir = Path.Combine(_baseDir, "dicts");
@@ -245,7 +249,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
             _hudY = Math.Max(40, screenH - h - 72);
         }
 
-        AddTrayIcon();
+        UpdateTrayTip();
         RegisterGlobalHotkeys();
         _inputTarget = GetInputTarget();
         SyncSystemImeMode();
@@ -323,8 +327,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
         }
     }
 
-    private void AddTrayIcon()
+    private void UpdateTrayTip()
     {
+        if (_hudHwnd == 0 || _shutdown.IsCancellationRequested) return;
+
         var nid = new NOTIFYICONDATAW
         {
             cbSize = (uint)sizeof(NOTIFYICONDATAW),
@@ -335,22 +341,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
             hIcon = GetCurrentTrayIcon()
         };
         WriteTip(&nid, BuildTrayTip());
-        _trayAdded = Shell_NotifyIconW(NIM_ADD, &nid);
-    }
 
-    private void UpdateTrayTip()
-    {
-        if (!_trayAdded) return;
-        var nid = new NOTIFYICONDATAW
-        {
-            cbSize = (uint)sizeof(NOTIFYICONDATAW),
-            hWnd = _hudHwnd,
-            uID = TrayIconId,
-            uFlags = NIF_ICON | NIF_TIP,
-            hIcon = GetCurrentTrayIcon()
-        };
-        WriteTip(&nid, BuildTrayTip());
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if (_trayAdded && Shell_NotifyIconW(NIM_MODIFY, &nid)) return;
+
+        _trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) || Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if (_trayAdded)
+            KillTimer(_hudHwnd, TimerTrayRetry);
+        else
+            SetTimer(_hudHwnd, TimerTrayRetry, TrayRetryMs, 0);
     }
 
     private string BuildTrayTip()
@@ -399,6 +397,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private void RemoveTrayIcon()
     {
+        if (_hudHwnd != 0) KillTimer(_hudHwnd, TimerTrayRetry);
         if (!_trayAdded) return;
         var nid = new NOTIFYICONDATAW { cbSize = (uint)sizeof(NOTIFYICONDATAW), hWnd = _hudHwnd, uID = TrayIconId };
         Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -1048,6 +1047,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private nint HandleHudWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
+        // Explorer discards the notification area registrations when it recreates the taskbar.
+        if (_taskbarCreatedMessage != 0 && msg == _taskbarCreatedMessage)
+        {
+            _trayAdded = false;
+            UpdateTrayTip();
+            return 0;
+        }
+
         switch (msg)
         {
             case WM_MOUSEACTIVATE:
@@ -1190,6 +1197,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 {
                     KillTimer(hwnd, TimerSystemImeSwitch);
                     SyncSystemImeMode();
+                }
+                else if (wParam == TimerTrayRetry)
+                {
+                    UpdateTrayTip();
                 }
                 return 0;
 
