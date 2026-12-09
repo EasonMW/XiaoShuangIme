@@ -292,7 +292,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
             DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, "v1.7.0 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, $"v{ImeHostApp.CurrentAppVersion} · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;
@@ -557,7 +557,10 @@ internal sealed unsafe class SettingsWindow : IDisposable
         DrawMiniSwitchChip(g, x + (cW + cGap) * 2, y, cW, cH, s, "繁体输出", _host.Config.TraditionalChinese, SettingsAction.ToggleTraditional, fNorm, true);
         y += cH + 10f * s;
 
-        DrawActionButton(g, x, y, 220f * s, 34f * s, s, _host.IsCheckingUpdate ? "正在检查 GitHub 更新..." : "检查软件更新 (GitHub)", true, SettingsAction.CheckAppUpdate, fBold);
+        string updateLabel = _host.IsCheckingUpdate
+            ? "正在处理软件更新..."
+            : _host.AvailableAppVersion is { } version ? $"查看新版 v{version}" : "检查软件更新 (GitHub)";
+        DrawActionButton(g, x, y, 220f * s, 34f * s, s, updateLabel, true, SettingsAction.CheckAppUpdate, fBold);
         y += 44f * s;
 
         DrawText(g, "快捷键速查", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 22f * s), StringAlignmentNear, StringAlignmentCenter);

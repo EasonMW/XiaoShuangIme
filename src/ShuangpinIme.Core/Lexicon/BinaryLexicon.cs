@@ -5,14 +5,14 @@ using System.Text;
 namespace ShuangpinIme.Core.Lexicon;
 
 /// <summary>
-/// Zero-GC-heap memory-mapped binary dictionary (XSLX v1).
+/// Memory-mapped binary dictionary (XSLX).
 /// Stores sorted Pinyin, Initials (简拼), and Wubi 86 tables in a flat binary file
 /// and performs O(log N) binary search directly on mapped memory.
 /// </summary>
 internal sealed unsafe class BinaryLexicon : IDisposable
 {
     private const uint Magic = 0x584C5358; // "XSLX"
-    private const uint FormatVersion = 2;
+    private const uint FormatVersion = 3;
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct Header
@@ -31,6 +31,8 @@ internal sealed unsafe class BinaryLexicon : IDisposable
         public long PinyinKeysOffset;
         public long InitialsKeysOffset;
         public long WubiKeysOffset;
+        public long ShapesOffset;
+        public int ShapeCount;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -56,43 +58,52 @@ internal sealed unsafe class BinaryLexicon : IDisposable
     private MemoryMappedViewAccessor? _accessor;
     private byte* _basePtr;
     private Header _header;
+    private Dictionary<string, string> _shapes = new(StringComparer.Ordinal);
 
     public int PinyinEntryCount => _header.PinyinEntryCount;
     public int WubiEntryCount => _header.WubiEntryCount;
+    public long Fingerprint => _header.Fingerprint;
     public bool IsOpen => _basePtr != null;
+
+    public string? GetShapeCode(string word) => _shapes.GetValueOrDefault(word);
 
     public static BinaryLexicon? TryOpen(string binPath, long expectedFingerprint)
     {
         if (!File.Exists(binPath)) return null;
+        var lexicon = new BinaryLexicon();
         try
         {
             var fi = new FileInfo(binPath);
             if (fi.Length < sizeof(Header)) return null;
 
-            var mmf = MemoryMappedFile.CreateFromFile(binPath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-            var accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+            lexicon._mmf = MemoryMappedFile.CreateFromFile(binPath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+            lexicon._accessor = lexicon._mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
             byte* ptr = null;
-            accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+            lexicon._accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+            lexicon._basePtr = ptr;
 
             var hdr = *(Header*)ptr;
-            if (hdr.Magic != Magic || hdr.Version != FormatVersion || hdr.Fingerprint != expectedFingerprint)
+            if (hdr.Magic != Magic || hdr.Version != FormatVersion || hdr.Fingerprint != expectedFingerprint ||
+                hdr.ShapesOffset < sizeof(Header) || hdr.ShapesOffset > fi.Length ||
+                hdr.ShapeCount < 0 || hdr.ShapeCount > (fi.Length - hdr.ShapesOffset) / 2)
             {
-                accessor.SafeMemoryMappedViewHandle.ReleasePointer();
-                accessor.Dispose();
-                mmf.Dispose();
+                lexicon.Dispose();
                 return null;
             }
 
-            return new BinaryLexicon
+            lexicon._header = hdr;
+            if (hdr.ShapeCount > 0)
             {
-                _mmf = mmf,
-                _accessor = accessor,
-                _basePtr = ptr,
-                _header = hdr
-            };
+                using var stream = lexicon._mmf.CreateViewStream(hdr.ShapesOffset, 0, MemoryMappedFileAccess.Read);
+                using var reader = new BinaryReader(stream, Encoding.UTF8);
+                for (int i = 0; i < hdr.ShapeCount; i++)
+                    lexicon._shapes.Add(reader.ReadString(), reader.ReadString());
+            }
+            return lexicon;
         }
         catch
         {
+            lexicon.Dispose();
             return null;
         }
     }
@@ -102,10 +113,10 @@ internal sealed unsafe class BinaryLexicon : IDisposable
         long fingerprint,
         Dictionary<string, List<WordEntry>> pinyinMap,
         Dictionary<string, List<WordEntry>> initialsMap,
-        Dictionary<string, List<WordEntry>> wubiMap)
+        Dictionary<string, List<WordEntry>> wubiMap,
+        Dictionary<string, string> shapes)
     {
-        string tmpPath = binPath + ".tmp";
-        var stringPool = new MemoryStream(4 * 1024 * 1024);
+        using var stringPool = new MemoryStream(4 * 1024 * 1024);
         var entries = new List<EntryRecord>(pinyinMap.Count + wubiMap.Count);
 
         uint AddString(string s, out ushort byteLen)
@@ -171,15 +182,17 @@ internal sealed unsafe class BinaryLexicon : IDisposable
             InitialsEntryCount = initEntries,
             WubiKeyCount = wbKeys.Count,
             WubiEntryCount = wbEntries,
-            StringPoolOffset = sizeof(Header)
+            StringPoolOffset = sizeof(Header),
+            ShapeCount = shapes.Count
         };
 
         hdr.EntriesOffset = hdr.StringPoolOffset + stringPool.Length;
         hdr.PinyinKeysOffset = hdr.EntriesOffset + (long)entries.Count * sizeof(EntryRecord);
         hdr.InitialsKeysOffset = hdr.PinyinKeysOffset + (long)pyKeys.Count * sizeof(KeyRecord);
         hdr.WubiKeysOffset = hdr.InitialsKeysOffset + (long)initKeys.Count * sizeof(KeyRecord);
+        hdr.ShapesOffset = hdr.WubiKeysOffset + (long)wbKeys.Count * sizeof(KeyRecord);
 
-        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+        using (var fs = new FileStream(binPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
         {
             fs.Write(new ReadOnlySpan<byte>(&hdr, sizeof(Header)));
             stringPool.Position = 0;
@@ -195,9 +208,13 @@ internal sealed unsafe class BinaryLexicon : IDisposable
             WriteKeySection(fs, pyKeys);
             WriteKeySection(fs, initKeys);
             WriteKeySection(fs, wbKeys);
+            using var writer = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true);
+            foreach (var (word, shape) in shapes)
+            {
+                writer.Write(word);
+                writer.Write(shape);
+            }
         }
-
-        File.Move(tmpPath, binPath, overwrite: true);
     }
 
     private static void WriteKeySection(FileStream fs, List<KeyRecord> keys)
@@ -285,7 +302,8 @@ internal sealed unsafe class BinaryLexicon : IDisposable
                 {
                     var er = entries[rec.FirstEntryIdx + (uint)i];
                     string word = Encoding.UTF8.GetString(pool + er.WordOffset, er.WordLen);
-                    string? shape = (charShapes is not null && word.Length == 1 && charShapes.TryGetValue(word, out var sh)) ? sh : null;
+                    string? shape = charShapes is not null && word.Length == 1
+                        ? GetShapeCode(word) ?? charShapes.GetValueOrDefault(word) : null;
                     dest.Add(new WordEntry(word, er.Freq, shape));
                 }
                 return;
@@ -333,7 +351,8 @@ internal sealed unsafe class BinaryLexicon : IDisposable
             {
                 var er = entries[rec.FirstEntryIdx + j];
                 string word = Encoding.UTF8.GetString(pool + er.WordOffset, er.WordLen);
-                string? shape = (charShapes is not null && word.Length == 1 && charShapes.TryGetValue(word, out var sh)) ? sh : null;
+                string? shape = charShapes is not null && word.Length == 1
+                    ? GetShapeCode(word) ?? charShapes.GetValueOrDefault(word) : null;
                 dest.Add((keyStr, new WordEntry(word, er.Freq, shape)));
             }
         }

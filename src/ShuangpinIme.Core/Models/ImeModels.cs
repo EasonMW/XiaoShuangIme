@@ -218,19 +218,19 @@ public sealed class AppConfig
     public bool TraditionalChinese { get; set; } = false;
 }
 
-public sealed class AppVersionInfo
+public sealed class AppReleaseManifest
 {
     [JsonPropertyName("version")]
     public string Version { get; set; } = "";
 
-    [JsonPropertyName("releaseDate")]
-    public string ReleaseDate { get; set; } = "";
-
     [JsonPropertyName("notes")]
     public string Notes { get; set; } = "";
 
-    [JsonPropertyName("downloadUrl")]
-    public string? DownloadUrl { get; set; }
+    [JsonPropertyName("sha256")]
+    public string Sha256 { get; set; } = "";
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
 }
 
 public sealed class GitHubReleaseInfo
@@ -241,8 +241,20 @@ public sealed class GitHubReleaseInfo
     [JsonPropertyName("body")]
     public string Body { get; set; } = "";
 
-    [JsonPropertyName("html_url")]
-    public string HtmlUrl { get; set; } = "";
+    [JsonPropertyName("assets")]
+    public List<GitHubReleaseAsset> Assets { get; set; } = [];
+}
+
+public sealed class GitHubReleaseAsset
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("digest")]
+    public string? Digest { get; set; }
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
 }
 
 [JsonSourceGenerationOptions(
@@ -254,7 +266,7 @@ public sealed class GitHubReleaseInfo
 [JsonSerializable(typeof(AppConfig))]
 [JsonSerializable(typeof(ImeViewState))]
 [JsonSerializable(typeof(UserDictFile))]
-[JsonSerializable(typeof(AppVersionInfo))]
+[JsonSerializable(typeof(AppReleaseManifest))]
 [JsonSerializable(typeof(GitHubReleaseInfo))]
 public partial class CoreJsonContext : JsonSerializerContext
 {

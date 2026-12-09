@@ -30,7 +30,11 @@ public sealed class LexiconStore : IDisposable
     private readonly Dictionary<string, UserDictEntry> _userEntries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, int>> _userBigrams = new(StringComparer.Ordinal);
 
+    private readonly object _cacheBuildLock = new();
+    private readonly object _mappingLock = new();
     private BinaryLexicon? _mmapLexicon;
+    private string? _mappedPath;
+    private bool _disposed;
     private int _memEntries;
     private int _memWubiEntries;
 
@@ -180,8 +184,14 @@ public sealed class LexiconStore : IDisposable
         inner[next] = inner.TryGetValue(next, out var cur) ? Math.Max(cur, weight) : weight;
     }
 
-    public string? GetShapeCode(string singleChar) =>
-        _charShapes.TryGetValue(singleChar, out var code) ? code : null;
+    public string? GetShapeCode(string singleChar)
+    {
+        lock (_mappingLock)
+            return GetShapeCodeCore(singleChar);
+    }
+
+    private string? GetShapeCodeCore(string singleChar) =>
+        _mmapLexicon?.GetShapeCode(singleChar) ?? _charShapes.GetValueOrDefault(singleChar);
 
     public IReadOnlyList<WordEntry> LookupExact(string pinyinKey)
     {
@@ -189,13 +199,20 @@ public sealed class LexiconStore : IDisposable
         if (_byPinyin.TryGetValue(pinyinKey, out var memList))
             result.AddRange(memList);
 
-        if (_mmapLexicon is not null)
+        int memCount = result.Count;
+        lock (_mappingLock)
         {
-            int memCount = result.Count;
-            _mmapLexicon.LookupPinyinExact(pinyinKey, result, _charShapes, 64);
-            if (memCount > 0 && result.Count > memCount)
-                DeduplicateKeepHigherFreq(result);
+            for (int i = 0; i < memCount; i++)
+            {
+                WordEntry entry = result[i];
+                if (entry.Text.Length != 1) continue;
+                entry.ShapeCode = GetShapeCodeCore(entry.Text) ?? entry.ShapeCode;
+                result[i] = entry;
+            }
+            _mmapLexicon?.LookupPinyinExact(pinyinKey, result, _charShapes, 64);
         }
+        if (memCount > 0 && result.Count > memCount)
+            DeduplicateKeepHigherFreq(result);
         return result;
     }
 
@@ -205,13 +222,13 @@ public sealed class LexiconStore : IDisposable
         if (_byInitials.TryGetValue(initialsKey, out var memList))
             result.AddRange(memList);
 
-        if (_mmapLexicon is not null)
+        int memCount = result.Count;
+        lock (_mappingLock)
         {
-            int memCount = result.Count;
-            _mmapLexicon.LookupInitialsExact(initialsKey, result, 25);
-            if (memCount > 0 && result.Count > memCount)
-                DeduplicateKeepHigherFreq(result);
+            _mmapLexicon?.LookupInitialsExact(initialsKey, result, 25);
         }
+        if (memCount > 0 && result.Count > memCount)
+            DeduplicateKeepHigherFreq(result);
         return result;
     }
 
@@ -221,14 +238,16 @@ public sealed class LexiconStore : IDisposable
         if (_wubiByCode.TryGetValue(code, out var memList))
             result.AddRange(memList);
 
-        _mmapLexicon?.LookupWubiExact(code, result, 35);
+        lock (_mappingLock)
+            _mmapLexicon?.LookupWubiExact(code, result, 35);
         return result;
     }
 
     public IEnumerable<(string PinyinKey, WordEntry Entry)> LookupPrefix(string pinyinPrefix, int limit = 20)
     {
         var list = new List<(string Key, WordEntry Entry)>(limit);
-        _mmapLexicon?.LookupPinyinPrefix(pinyinPrefix, list, _charShapes, limit);
+        lock (_mappingLock)
+            _mmapLexicon?.LookupPinyinPrefix(pinyinPrefix, list, _charShapes, limit);
         if (list.Count < limit)
         {
             foreach (var kv in _byPinyin)
@@ -237,7 +256,10 @@ public sealed class LexiconStore : IDisposable
                 {
                     foreach (var e in kv.Value)
                     {
-                        list.Add((kv.Key, e));
+                        var entry = e;
+                        if (entry.Text.Length == 1)
+                            entry.ShapeCode = GetShapeCode(entry.Text) ?? entry.ShapeCode;
+                        list.Add((kv.Key, entry));
                         if (list.Count >= limit) break;
                     }
                 }
@@ -250,7 +272,8 @@ public sealed class LexiconStore : IDisposable
     public IEnumerable<(string Code, WordEntry Entry)> LookupWubiPrefix(string codePrefix, int limit = 25)
     {
         var list = new List<(string Code, WordEntry Entry)>(limit);
-        _mmapLexicon?.LookupWubiPrefix(codePrefix, list, limit);
+        lock (_mappingLock)
+            _mmapLexicon?.LookupWubiPrefix(codePrefix, list, limit);
         if (list.Count < limit && _wubiByCode.Count > 0)
         {
             bool hasWildcard = codePrefix.Contains('z');
@@ -435,6 +458,12 @@ public sealed class LexiconStore : IDisposable
     /// </summary>
     public int LoadDirectory(string dictsDirectory, bool loadWubiImmediately = false)
     {
+        lock (_cacheBuildLock)
+            return LoadDirectoryCore(dictsDirectory);
+    }
+
+    private int LoadDirectoryCore(string dictsDirectory)
+    {
         if (!Directory.Exists(dictsDirectory)) return 0;
 
         var sourceFiles = Directory.EnumerateFiles(dictsDirectory)
@@ -449,23 +478,71 @@ public sealed class LexiconStore : IDisposable
         if (sourceFiles.Count == 0) return 0;
 
         long fingerprint = ComputeFingerprint(sourceFiles);
-        string binPath = Path.Combine(dictsDirectory, "lexicon.bin");
-
-        // Close any existing mapping before reopening/rebuilding
-        _mmapLexicon?.Dispose();
-        _mmapLexicon = null;
+        string binPath = Path.GetFullPath(Path.Combine(dictsDirectory, "lexicon.bin"));
 
         var opened = BinaryLexicon.TryOpen(binPath, fingerprint);
-        if (opened is null)
+        if (opened is not null)
         {
-            BuildBinaryCache(sourceFiles, binPath, fingerprint);
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            opened = BinaryLexicon.TryOpen(binPath, fingerprint);
+            lock (_mappingLock)
+                return ReplaceMapping(opened, binPath, sourceFiles.Count);
         }
 
+        string stagingPath = $"{binPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            BuildBinaryCache(sourceFiles, stagingPath, fingerprint);
+            using (var staged = BinaryLexicon.TryOpen(stagingPath, fingerprint))
+            {
+                if (staged is null)
+                    throw new IOException("无法读取新建的词库缓存。");
+            }
+
+            lock (_mappingLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                long? previousFingerprint = _mmapLexicon?.Fingerprint;
+                var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (string.Equals(_mappedPath, binPath, pathComparison))
+                {
+                    _mmapLexicon?.Dispose();
+                    _mmapLexicon = null;
+                }
+
+                try
+                {
+                    File.Move(stagingPath, binPath, overwrite: true);
+                }
+                catch
+                {
+                    if (_mmapLexicon is null && previousFingerprint.HasValue)
+                        _mmapLexicon = BinaryLexicon.TryOpen(binPath, previousFingerprint.Value);
+                    throw;
+                }
+
+                opened = BinaryLexicon.TryOpen(binPath, fingerprint)
+                    ?? throw new IOException("无法打开新的词库缓存。");
+                return ReplaceMapping(opened, binPath, sourceFiles.Count);
+            }
+        }
+        finally
+        {
+            if (File.Exists(stagingPath)) File.Delete(stagingPath);
+        }
+    }
+
+    private int ReplaceMapping(BinaryLexicon opened, string binPath, int sourceFileCount)
+    {
+        if (_disposed)
+        {
+            opened.Dispose();
+            throw new ObjectDisposedException(nameof(LexiconStore));
+        }
+
+        _mmapLexicon?.Dispose();
         _mmapLexicon = opened;
-        LoadedExternalFiles = sourceFiles.Count;
-        return (_mmapLexicon?.PinyinEntryCount ?? 0) + (_mmapLexicon?.WubiEntryCount ?? 0);
+        _mappedPath = binPath;
+        LoadedExternalFiles = sourceFileCount;
+        return opened.PinyinEntryCount + opened.WubiEntryCount;
     }
 
     private void BuildBinaryCache(List<string> sourceFiles, string binPath, long fingerprint)
@@ -473,27 +550,13 @@ public sealed class LexiconStore : IDisposable
         var tmpPy = new Dictionary<string, List<WordEntry>>(120000, StringComparer.Ordinal);
         var tmpInit = new Dictionary<string, List<WordEntry>>(32000, StringComparer.Ordinal);
         var tmpWubi = new Dictionary<string, List<WordEntry>>(64000, StringComparer.Ordinal);
+        var shapes = new Dictionary<string, string>(StringComparer.Ordinal);
         int pyCnt = 0, wbCnt = 0;
 
         foreach (var file in sourceFiles)
-        {
-            try
-            {
-                string ext = Path.GetExtension(file).ToLowerInvariant();
-                string fileName = Path.GetFileName(file);
-                if (ext == ".scel")
-                    ParseSogouScelToMaps(file, tmpPy, tmpInit, ref pyCnt);
-                else if ((ext is ".yaml" or ".yml") && fileName.Contains("wubi", StringComparison.OrdinalIgnoreCase))
-                    ParseWubiYamlToMap(file, tmpWubi, ref wbCnt);
-                else if (ext is ".yaml" or ".yml")
-                    ParseRimeYamlToMaps(file, tmpPy, tmpInit, ref pyCnt);
-                else
-                    ParsePlainTextToMaps(file, tmpPy, tmpInit, ref pyCnt);
-            }
-            catch { }
-        }
+            ParseDictionary(file, tmpPy, tmpInit, tmpWubi, shapes, ref pyCnt, ref wbCnt);
 
-        BinaryLexicon.Build(binPath, fingerprint, tmpPy, tmpInit, tmpWubi);
+        BinaryLexicon.Build(binPath, fingerprint, tmpPy, tmpInit, tmpWubi, shapes);
     }
 
     private static long ComputeFingerprint(List<string> files)
@@ -514,17 +577,8 @@ public sealed class LexiconStore : IDisposable
 
     public int LoadExternalDictionary(string filePath)
     {
-        string ext = Path.GetExtension(filePath).ToLowerInvariant();
-        string fileName = Path.GetFileName(filePath);
         int before = _memEntries + _memWubiEntries;
-        if (ext == ".scel")
-            ParseSogouScelToMaps(filePath, _byPinyin, _byInitials, ref _memEntries);
-        else if ((ext is ".yaml" or ".yml") && fileName.Contains("wubi", StringComparison.OrdinalIgnoreCase))
-            ParseWubiYamlToMap(filePath, _wubiByCode, ref _memWubiEntries);
-        else if (ext is ".yaml" or ".yml")
-            ParseRimeYamlToMaps(filePath, _byPinyin, _byInitials, ref _memEntries);
-        else if (ext is ".txt" or ".tsv")
-            ParsePlainTextToMaps(filePath, _byPinyin, _byInitials, ref _memEntries);
+        ParseDictionary(filePath, _byPinyin, _byInitials, _wubiByCode, _charShapes, ref _memEntries, ref _memWubiEntries);
 
         int added = (_memEntries + _memWubiEntries) - before;
         if (added > 0) LoadedExternalFiles++;
@@ -534,11 +588,41 @@ public sealed class LexiconStore : IDisposable
     public int LoadRimeYaml(string filePath)
     {
         int before = _memEntries;
-        ParseRimeYamlToMaps(filePath, _byPinyin, _byInitials, ref _memEntries);
+        ParseRimeYamlToMaps(filePath, _byPinyin, _byInitials, _charShapes, ref _memEntries);
         return _memEntries - before;
     }
 
-    private void ParseRimeYamlToMaps(string filePath, Dictionary<string, List<WordEntry>> pyMap, Dictionary<string, List<WordEntry>> initMap, ref int counter)
+    public int CountDictionaryEntries(string filePath)
+    {
+        int pinyinCount = 0, wubiCount = 0;
+        ParseDictionary(filePath, new(StringComparer.Ordinal), new(StringComparer.Ordinal),
+            new(StringComparer.Ordinal), new(StringComparer.Ordinal), ref pinyinCount, ref wubiCount);
+        return pinyinCount + wubiCount;
+    }
+
+    private void ParseDictionary(string filePath, Dictionary<string, List<WordEntry>> pyMap,
+        Dictionary<string, List<WordEntry>> initMap, Dictionary<string, List<WordEntry>> wubiMap,
+        Dictionary<string, string> shapes, ref int pinyinCount, ref int wubiCount)
+    {
+        string ext = Path.GetExtension(filePath).ToLowerInvariant();
+        switch (ext)
+        {
+            case ".scel":
+                ParseSogouScelToMaps(filePath, pyMap, initMap, ref pinyinCount);
+                break;
+            case ".yaml" or ".yml" when Path.GetFileName(filePath).Contains("wubi", StringComparison.OrdinalIgnoreCase):
+                ParseWubiYamlToMap(filePath, wubiMap, ref wubiCount);
+                break;
+            case ".yaml" or ".yml":
+                ParseRimeYamlToMaps(filePath, pyMap, initMap, shapes, ref pinyinCount);
+                break;
+            case ".txt" or ".tsv":
+                ParsePlainTextToMaps(filePath, pyMap, initMap, shapes, ref pinyinCount);
+                break;
+        }
+    }
+
+    private void ParseRimeYamlToMaps(string filePath, Dictionary<string, List<WordEntry>> pyMap, Dictionary<string, List<WordEntry>> initMap, Dictionary<string, string> shapes, ref int counter)
     {
         bool inBody = false;
         foreach (var rawLine in File.ReadLines(filePath, Encoding.UTF8))
@@ -549,22 +633,22 @@ public sealed class LexiconStore : IDisposable
                 continue;
             }
             if (rawLine.Length == 0 || rawLine[0] == '#') continue;
-            ParseTsvLineToMaps(rawLine, pyMap, initMap, ref counter);
+            ParseTsvLineToMaps(rawLine, pyMap, initMap, shapes, ref counter);
         }
         if (!inBody)
-            ParsePlainTextToMaps(filePath, pyMap, initMap, ref counter);
+            ParsePlainTextToMaps(filePath, pyMap, initMap, shapes, ref counter);
     }
 
-    private void ParsePlainTextToMaps(string filePath, Dictionary<string, List<WordEntry>> pyMap, Dictionary<string, List<WordEntry>> initMap, ref int counter)
+    private void ParsePlainTextToMaps(string filePath, Dictionary<string, List<WordEntry>> pyMap, Dictionary<string, List<WordEntry>> initMap, Dictionary<string, string> shapes, ref int counter)
     {
         foreach (var rawLine in File.ReadLines(filePath, Encoding.UTF8))
         {
             if (rawLine.Length == 0 || rawLine[0] == '#') continue;
-            ParseTsvLineToMaps(rawLine, pyMap, initMap, ref counter);
+            ParseTsvLineToMaps(rawLine, pyMap, initMap, shapes, ref counter);
         }
     }
 
-    private void ParseTsvLineToMaps(string line, Dictionary<string, List<WordEntry>> pyMap, Dictionary<string, List<WordEntry>> initMap, ref int counter)
+    private void ParseTsvLineToMaps(string line, Dictionary<string, List<WordEntry>> pyMap, Dictionary<string, List<WordEntry>> initMap, Dictionary<string, string> shapes, ref int counter)
     {
         int t1 = line.IndexOf('\t');
         if (t1 <= 0) return;
@@ -590,7 +674,7 @@ public sealed class LexiconStore : IDisposable
 
         string py = NormalizePinyinKey(rawPy);
         if (py.Length == 0) return;
-        if (shape is not null && word.Length == 1) _charShapes[word] = shape;
+        if (shape is not null && word.Length == 1) shapes[word] = shape;
 
         AddWordToMap(pyMap, initMap, word, py, freq, shape, isUser: false, ref counter);
     }
@@ -702,7 +786,11 @@ public sealed class LexiconStore : IDisposable
 
     public void Dispose()
     {
-        _mmapLexicon?.Dispose();
-        _mmapLexicon = null;
+        lock (_mappingLock)
+        {
+            _disposed = true;
+            _mmapLexicon?.Dispose();
+            _mmapLexicon = null;
+        }
     }
 }

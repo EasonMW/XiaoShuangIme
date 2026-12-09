@@ -83,9 +83,16 @@ internal static unsafe partial class Win32
     public const uint NIF_MESSAGE = 0x00000001;
     public const uint NIF_ICON = 0x00000002;
     public const uint NIF_TIP = 0x00000004;
+    public const uint NIF_INFO = 0x00000010;
+    public const uint NIIF_INFO = 0x00000001;
+    public const uint NIIF_NOSOUND = 0x00000010;
+    public const uint NIN_BALLOONUSERCLICK = 0x0405;
 
     public const int WH_KEYBOARD_LL = 13;
     public const uint LLKHF_INJECTED = 0x00000010;
+    public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    public const uint EVENT_OBJECT_FOCUS = 0x8005;
+    public const uint WINEVENT_OUTOFCONTEXT = 0;
 
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
@@ -501,6 +508,15 @@ internal static unsafe partial class Win32
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint SetWinEventHook(uint eventMin, uint eventMax, nint module,
+        delegate* unmanaged[Stdcall]<nint, uint, nint, int, int, uint, uint, void> callback,
+        uint processId, uint threadId, uint flags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool UnhookWinEvent(nint hook);
 
     [LibraryImport("user32.dll")]
     public static partial short GetAsyncKeyState(int vKey);

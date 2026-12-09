@@ -47,15 +47,20 @@ public static class LexiconUpdater
         {
             ct.ThrowIfCancellationRequested();
             string destPath = Path.Combine(dictsDirectory, fileName);
-            string tmpPath = destPath + ".tmp";
+            string tmpPath = $"{destPath}.{Guid.NewGuid():N}.tmp";
             bool downloaded = false;
+            string? lastError = null;
 
             foreach (var url in urls)
             {
                 try
                 {
                     using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-                    if (!resp.IsSuccessStatusCode) continue;
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        lastError = $"HTTP {(int)resp.StatusCode}";
+                        continue;
+                    }
 
                     await using (var src = await resp.Content.ReadAsStreamAsync(ct))
                     await using (var dst = File.Create(tmpPath))
@@ -67,15 +72,17 @@ public static class LexiconUpdater
                     var fi = new FileInfo(tmpPath);
                     if (fi.Length > 1024)
                     {
+                        ct.ThrowIfCancellationRequested();
                         File.Move(tmpPath, destPath, overwrite: true);
                         updated++;
                         downloaded = true;
                         break;
                     }
+                    lastError = "文件内容为空或不完整";
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    if (url == urls[^1]) errors.Add($"{fileName}: {ex.Message}");
+                    lastError = ex.Message;
                 }
                 finally
                 {
@@ -86,13 +93,13 @@ public static class LexiconUpdater
                 }
             }
 
-            if (!downloaded && errors.Count == 0)
-                errors.Add($"{fileName}: 下载失败");
+            if (!downloaded)
+                errors.Add($"{fileName}: {lastError ?? "下载失败"}");
         }
 
-        if (updated == 0)
-            return new DictUpdateResult(false, 0, errors.Count > 0 ? string.Join("\n", errors) : "无法连接到词库源。");
-
-        return new DictUpdateResult(true, updated, $"已成功更新 {updated} 个雾凇拼音词库文件。");
+        string summary = $"已更新 {updated}/{Sources.Length} 个雾凇拼音词库文件。";
+        if (errors.Count > 0)
+            summary += $"\n{string.Join("\n", errors)}";
+        return new DictUpdateResult(errors.Count == 0, updated, summary);
     }
 }

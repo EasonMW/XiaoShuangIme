@@ -1,8 +1,11 @@
+using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Core.Schemes;
+using ShuangpinIme.Core.Updater;
 
 int passed = 0, failed = 0;
 
@@ -68,6 +71,9 @@ string? committed = engine.SelectCandidate(0);
 var assocState = engine.GetViewState();
 Assert(committed == "我们" && assocState.IsAssociationMode && assocState.Candidates.Count > 0,
     "提交后触发智能联想", $"committed='{committed}', assocCount={assocState.Candidates.Count}");
+engine.ResetInputContext();
+Assert(!engine.HasActiveComposition && !engine.HasCandidates && !engine.GetViewState().IsAssociationMode,
+    "切换输入焦点清除组词和联想");
 
 // 6. Dynamic User Frequency Learning
 lexicon.RecordCommit("自造测试词", "zi zao ce shi ci", null);
@@ -82,6 +88,146 @@ File.Delete(tmpYaml);
 Assert(yamlAdded >= 1, "Rime/雾凇 .dict.yaml 导入", $"added={yamlAdded}");
 TypeAndCheck(engine, "liangzijisuan", "量子计算", "导入词库立即生效(全拼)");
 TypeAndCheck(engine, "llzijisr", "量子计算", "导入词库立即生效(小鹤双拼)");
+
+var regressionDir = Directory.CreateTempSubdirectory("spime-lexicon-test-");
+try
+{
+    string customDict = Path.Combine(regressionDir.FullName, "custom.tsv");
+    string invalidDict = Path.Combine(regressionDir.FullName, "invalid.tsv");
+    File.WriteAllText(customDict, "龘\tda\t99999\tzz\n");
+    File.WriteAllText(invalidDict, "this file has no dictionary entries\n");
+
+    using (var newLexicon = new LexiconStore())
+    {
+        Assert(newLexicon.CountDictionaryEntries(customDict) == 1 &&
+            newLexicon.CountDictionaryEntries(invalidDict) == 0 &&
+            newLexicon.GetShapeCode("龘") is null, "验证词库内容时拒绝空词库且不改动当前词库");
+        newLexicon.LoadDirectory(regressionDir.FullName);
+        Assert(newLexicon.GetShapeCode("龘") == "zz", "首次建立词库缓存保留自定义鹤形码");
+    }
+
+    using var cachedLexicon = new LexiconStore();
+    cachedLexicon.LoadDirectory(regressionDir.FullName);
+    Assert(cachedLexicon.GetShapeCode("龘") == "zz" &&
+        cachedLexicon.LookupExact("da").Any(e => e.Text == "龘" && e.ShapeCode == "zz") &&
+        cachedLexicon.LookupPrefix("da").Any(e => e.Entry.Text == "龘" && e.Entry.ShapeCode == "zz"),
+        "重新打开词库缓存时恢复自定义鹤形码");
+    var cachedEngine = new ImeEngine(cachedLexicon, yx) { InputMode = InputMode.XiaoheYinXing };
+    TypeAndCheck(cachedEngine, "dazz", "龘", "重新打开缓存后支持自定义音形选词");
+
+    File.AppendAllText(customDict, "词库测试\tci ku ce shi\t10000\n");
+    using var stopLookup = new CancellationTokenSource();
+    var lookups = Task.Run(() =>
+    {
+        while (!stopLookup.IsCancellationRequested)
+        {
+            if (!cachedLexicon.LookupExact("da").Any(e => e.Text == "龘"))
+                return false;
+            Thread.Yield();
+        }
+        return true;
+    });
+    try
+    {
+        cachedLexicon.LoadDirectory(regressionDir.FullName);
+    }
+    finally
+    {
+        stopLookup.Cancel();
+    }
+    Assert(await lookups && cachedLexicon.LookupExact("ci ku ce shi").Any(e => e.Text == "词库测试"),
+        "词库重建期间仍可查询，完成后新词生效");
+}
+finally
+{
+    foreach (var file in regressionDir.EnumerateFiles()) file.Delete();
+    regressionDir.Delete();
+}
+
+byte[] updateContent = "ordinary update test data"u8.ToArray();
+string updateHash = Convert.ToHexString(SHA256.HashData(updateContent));
+const string releasePage = "https://github.com/EasonMW/XiaoShuangIme/releases/tag/v1.7.1";
+const string versionedManifest = "https://github.com/EasonMW/XiaoShuangIme/releases/download/v1.7.1/update.json";
+const string latestManifest = AppUpdater.ReleasesUrl + "/download/update.json";
+
+int apiCalls = 0;
+using (var withManifest = new HttpClient(new TestUpdateServer(request =>
+    request.RequestUri!.AbsoluteUri switch
+    {
+        latestManifest => Redirect(versionedManifest),
+        versionedManifest => Redirect("https://release-assets.githubusercontent.com/update.json"),
+        "https://release-assets.githubusercontent.com/update.json" => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""
+                {"version":"1.7.1","notes":"Test release","sha256":"{{updateHash}}","size":{{updateContent.Length}}}
+                """)
+        },
+        _ => RateLimited()
+    })))
+{
+    var update = await AppUpdater.CheckForUpdateAsync(withManifest, "1.7.0");
+    Assert(update.Success && update.HasUpdate && update.CanInstall && update.InstallerSha256 == updateHash &&
+        update.ReleasePageUrl == releasePage && update.DownloadUrl.EndsWith("/v1.7.1/XiaoShuangIme_Setup_1.7.1.exe") &&
+        apiCalls == 0, "使用 GitHub Release 清单检测和校验升级，无需 API 配额");
+    var current = await AppUpdater.CheckForUpdateAsync(withManifest, "1.7.1");
+    Assert(current.Success && !current.HasUpdate, "升级到同一版本后不再提示更新");
+}
+
+HttpResponseMessage RateLimited()
+{
+    apiCalls++;
+    return new HttpResponseMessage(HttpStatusCode.Forbidden);
+}
+
+static HttpResponseMessage Redirect(string url)
+{
+    var response = new HttpResponseMessage(HttpStatusCode.Found);
+    response.Headers.Location = new Uri(url);
+    return response;
+}
+
+using (var official = new HttpClient(new TestUpdateServer(request =>
+    request.RequestUri!.AbsoluteUri == latestManifest ? new HttpResponseMessage(HttpStatusCode.NotFound)
+        : request.RequestUri.Host == "api.github.com" ? new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""
+                {"tag_name":"v1.7.1","assets":[{"name":"XiaoShuangIme_Setup_1.7.1.exe","digest":"sha256:{{updateHash}}","size":{{updateContent.Length}}}]}
+                """),
+        }
+        : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(updateContent) })))
+{
+    var update = await AppUpdater.CheckForUpdateAsync(official, "1.7.0");
+    Assert(update.Success && update.HasUpdate && update.CanInstall && update.InstallerSha256 == updateHash,
+        "软件更新使用 GitHub 官方资产的 SHA-256");
+
+    var download = await AppUpdater.DownloadInstallerAsync(official, update);
+    Assert(download.Success && download.InstallerPath is not null &&
+        File.ReadAllBytes(download.InstallerPath).AsSpan().SequenceEqual(updateContent),
+        "安装包校验通过后才生成可交付文件");
+    if (download.InstallerPath is { } downloaded)
+    {
+        File.Delete(downloaded);
+        Directory.Delete(Path.GetDirectoryName(downloaded)!);
+    }
+
+    var checksumMismatch = update with { InstallerSha256 = new string('0', 64) };
+    var rejected = await AppUpdater.DownloadInstallerAsync(official, checksumMismatch);
+    Assert(!rejected.Success && rejected.InstallerPath is null, "SHA-256 不符时中止一键升级");
+}
+
+using (var fallback = new HttpClient(new TestUpdateServer(request =>
+    request.RequestUri!.AbsoluteUri switch
+    {
+        latestManifest => Redirect("https://example.test/update.json"),
+        AppUpdater.ReleasesUrl => Redirect(releasePage),
+        _ => RateLimited()
+    })))
+{
+    var update = await AppUpdater.CheckForUpdateAsync(fallback, "1.7.0");
+    var download = await AppUpdater.DownloadInstallerAsync(fallback, update);
+    Assert(update.Success && update.HasUpdate && !update.CanInstall && !download.Success &&
+        update.ReleasePageUrl == releasePage && apiCalls == 1, "拒绝非 GitHub 清单跳转并引导到官方发布页");
+}
 
 // 8. Real rime-ice 200k+ lexicon test
 string dictsDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dicts"));
@@ -198,7 +344,20 @@ if (Directory.Exists(dictsDir))
     var summary = tracker.GetSummary();
     Assert(summary.SessionChars == 10 && summary.AccuracyPercent > 90 && summary.FirstChoicePercent == 100 && summary.OverallScore > 0 && summary.Grade != "-",
         "打字速度与准确率评分系统", $"cpm={summary.CurrentCpm}, acc={summary.AccuracyPercent}, score={summary.OverallScore}, grade={summary.Grade}");
+
+    bigEng.Clear();
+    foreach (char key in "nihao") bigEng.ProcessChar(key);
+    Assert(bigEng.SelectCandidate(bigEng.PageSize) is null && bigEng.GetViewState().RawInput == "nihao",
+        "候选数字选择不能跨页");
+    Assert(bigEng.NextPage() && bigEng.SelectCandidate(-1) is null && bigEng.GetViewState().PageIndex == 1 &&
+        bigEng.SelectCandidate(0) is not null, "只允许选择当前页的候选");
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
+
+sealed class TestUpdateServer(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(respond(request));
+}

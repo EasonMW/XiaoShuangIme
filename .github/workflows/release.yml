@@ -14,12 +14,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
+
+      - name: Verify release version
+        id: version
+        shell: pwsh
+        run: |
+          $metadata = Get-Content version.json -Raw | ConvertFrom-Json
+          $version = $metadata.version
+          $project = [xml](Get-Content src/ShuangpinIme.Windows/ShuangpinIme.Windows.csproj -Raw)
+          $installer = Get-Content installer/XiaoShuangIme.iss -Raw
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or
+              $project.Project.PropertyGroup.Version -ne $version -or
+              $installer -notmatch ('(?m)^#define MyAppVersion "' + [regex]::Escape($version) + '"\s*$')) {
+            throw 'The versions in version.json, the Windows project and the installer must match.'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Expected tag v$version, got $env:GITHUB_REF_NAME."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Download rime-ice & wubi86 dictionaries
         shell: pwsh
@@ -38,15 +58,51 @@ jobs:
       - name: Build Inno Setup Installer
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) { choco install innosetup -y --no-progress }
-          iscc installer/XiaoShuangIme.iss
+          function Find-InstallerCompiler {
+            $command = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+            if ($command) { return $command.Source }
+            foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+              foreach ($folder in @('Inno Setup 7', 'Inno Setup 6')) {
+                $candidate = Join-Path $root "$folder/ISCC.exe"
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+              }
+            }
+          }
+          $iscc = Find-InstallerCompiler
+          if (!$iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+            $iscc = Find-InstallerCompiler
+          }
+          if (!$iscc) { throw 'Inno Setup compiler was not found.' }
+          & $iscc installer/XiaoShuangIme.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+
+      - name: Generate update manifest
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $metadata = Get-Content version.json -Raw | ConvertFrom-Json
+          $installer = Get-Item -LiteralPath "installer/output/XiaoShuangIme_Setup_$env:APP_VERSION.exe"
+          $app = Get-Item -LiteralPath 'src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe'
+          if (([version]$app.VersionInfo.FileVersion).ToString(3) -ne $env:APP_VERSION) {
+            throw "Generated executable version $($app.VersionInfo.FileVersion) does not match $env:APP_VERSION."
+          }
+          [ordered]@{
+            version = $env:APP_VERSION
+            notes = $metadata.notes
+            sha256 = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            size = $installer.Length
+          } | ConvertTo-Json | Set-Content -LiteralPath 'installer/output/update.json' -Encoding utf8
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3.0.5
         with:
           files: |
-            installer/output/*.exe
+            installer/output/XiaoShuangIme_Setup_${{ steps.version.outputs.version }}.exe
             src/ShuangpinIme.Windows/bin/Release/net10.0-windows/win-x64/publish/XiaoShuangIme.exe
+            installer/output/update.json
+          fail_on_unmatched_files: true
           generate_release_notes: true

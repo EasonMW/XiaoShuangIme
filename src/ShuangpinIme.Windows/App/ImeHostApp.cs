@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -28,8 +29,13 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private const int HotkeyToggleTraditional = 6;
 
     private const uint WM_REFRESH_UI = WM_APP + 2;
+    private const uint WM_RUN_UI_WORK = WM_APP + 3;
     private const nuint TimerAutoHideHud = 101;
+    private const nuint TimerDictUpdate = 102;
+    private const nuint TimerAppUpdate = 103;
     private const uint AutoHideDelayMs = 1800;
+    private const uint HourMs = 60 * 60 * 1000;
+    private const uint AppUpdateCheckIntervalMs = 24 * HourMs;
 
     // Menu command IDs
     private const uint CmdSchemeBase = 2000;
@@ -93,6 +99,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private readonly TextTransform _textTransform = new();
     private readonly TypingStatsTracker _stats = new();
     private readonly HashSet<string> _pressedKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<Action> _uiWork = new();
+    private readonly CancellationTokenSource _shutdown = new();
 
     public AppConfig Config => _config;
     public InputMode CurrentInputMode => _engine.InputMode;
@@ -103,12 +111,16 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public int UserLearnedCount => _lexicon.UserLearnedCount;
     public bool IsUpdatingDict => _isUpdatingDict;
     public bool IsCheckingUpdate => _isCheckingUpdate;
+    public string? AvailableAppVersion => _availableAppUpdate?.LatestVersion;
     public nint LargeIconHandle => _hIconLarge;
     public nint SmallIconHandle => _hIconSmall;
 
     private nint _hudHwnd;
     private nint _candHwnd;
     private nint _hHook;
+    private nint _foregroundHook;
+    private nint _focusHook;
+    private (nint Foreground, nint Focus) _inputTarget;
     private nint _hIconLarge;
     private nint _hIconSmall;
     private nint _hTrayIconCn;
@@ -131,7 +143,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.7.0";
+    private bool _showUpdateCheckResult;
+    private string? _lastNotifiedVersion;
+    private AppUpdateCheckResult? _availableAppUpdate;
+    internal static string CurrentAppVersion { get; } = typeof(ImeHostApp).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
     public ImeHostApp()
     {
@@ -228,8 +243,13 @@ internal sealed unsafe class ImeHostApp : IDisposable
         AddTrayIcon();
         RegisterGlobalHotkeys();
         InstallKeyboardHook();
+        _inputTarget = GetInputTarget();
+        _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
+        _focusHook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         RedrawHud();
+        SetTimer(_hudHwnd, TimerDictUpdate, HourMs, 0);
         CheckScheduledDictUpdate();
+        CheckScheduledAppUpdate();
 
         while (GetMessageW(out var msg, 0, 0, 0) > 0)
         {
@@ -343,6 +363,24 @@ internal sealed unsafe class ImeHostApp : IDisposable
                      + (_config.FullWidthMode ? "·全角" : "")
                      + (_config.ChinesePunctuation ? "" : "·英标");
         return $"小双输入法 [{mode}{flags}] - {_engine.ActiveScheme.Name}";
+    }
+
+    private bool ShowAppUpdateNotification(string version)
+    {
+        if (!_trayAdded) return false;
+
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)sizeof(NOTIFYICONDATAW),
+            hWnd = _hudHwnd,
+            uID = TrayIconId,
+            uFlags = NIF_INFO,
+            dwInfoFlags = NIIF_INFO | NIIF_NOSOUND
+        };
+        "小双输入法更新".AsSpan().CopyTo(new Span<char>(nid.szInfoTitle, 64));
+        string message = $"发现新版本 v{version}，点击查看并安装。";
+        message.AsSpan(0, Math.Min(message.Length, 255)).CopyTo(new Span<char>(nid.szInfo, 256));
+        return Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
     private static void WriteTip(NOTIFYICONDATAW* nid, string text)
@@ -670,7 +708,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private void CheckScheduledDictUpdate()
     {
-        if (!_config.AutoUpdateDicts) return;
+        if (!_config.AutoUpdateDicts || _isUpdatingDict) return;
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long intervalSec = Math.Max(1, _config.AutoUpdateIntervalDays) * 86400L;
         if (_config.LastDictUpdateUtc > 0 && (now - _config.LastDictUpdateUtc) < intervalSec)
@@ -689,43 +727,62 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private void TriggerDictUpdate(bool silent)
     {
+        RunDictionaryWork(ct =>
+        {
+            var result = LexiconUpdater.UpdateRimeIceAsync(_dictsDir, ct).GetAwaiter().GetResult();
+            if (result.UpdatedFiles == 0) return result;
+
+            ct.ThrowIfCancellationRequested();
+            _lexicon.LoadDirectory(_dictsDir);
+            return result with { Message = $"{result.Message}\n当前拼音词条：{_lexicon.TotalEntries:N0}" };
+        }, onlineUpdate: true, silent);
+    }
+
+    private void RunDictionaryWork(Func<CancellationToken, DictUpdateResult> operation, bool onlineUpdate, bool silent)
+    {
         if (_isUpdatingDict)
         {
             if (!silent)
-                MessageBoxW(_hudHwnd, "词库正在后台更新中，请稍候...", "词库更新", MB_OK | MB_ICONINFORMATION);
+                ShowAppNotice("词库处理中", "请等当前的词库操作完成再试。", "知道了");
             return;
         }
 
         _isUpdatingDict = true;
+        _settingsWindow.RedrawIfVisible();
+        var ct = _shutdown.Token;
         _ = Task.Run(() =>
         {
+            DictUpdateResult result;
             try
             {
-                var res = LexiconUpdater.UpdateRimeIceAsync(_dictsDir).GetAwaiter().GetResult();
-                if (res.Success)
-                {
-                    int added = _lexicon.LoadDirectory(_dictsDir);
-                    _config.LastDictUpdateUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    SaveConfig();
-                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-                    UpdateTrayTip();
-                    if (!silent)
-                        ShowAppNotice("词库更新完成", $"{res.Message}\n新增词条：{added:N0}\n当前总词条：{_lexicon.TotalEntries:N0}", "知道了");
-                }
-                else if (!silent)
-                {
-                    ShowAppNotice("词库更新失败", res.Message, "知道了", isError: true);
-                }
+                result = operation(ct);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                if (!silent)
-                    ShowAppNotice("词库更新异常", ex.Message, "知道了", isError: true);
+                result = new DictUpdateResult(false, 0, ex.Message);
             }
-            finally
+            catch (Exception) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            PostToUi(() =>
             {
                 _isUpdatingDict = false;
-            }
+                if (onlineUpdate && result.Success)
+                {
+                    _config.LastDictUpdateUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    SaveConfig();
+                }
+
+                UpdateTrayTip();
+                _settingsWindow.RedrawIfVisible();
+                if (!silent)
+                {
+                    string action = onlineUpdate ? "词库更新" : "词库导入";
+                    ShowAppNotice(action + (result.Success ? "完成" : "未完成"), result.Message, "知道了", isError: !result.Success);
+                }
+            });
         });
     }
 
@@ -743,21 +800,39 @@ internal sealed unsafe class ImeHostApp : IDisposable
         string? filePath = ShowOpenDialog("导入外部词库（支持搜狗 .scel / 雾凇 .dict.yaml / .txt）", filter, _dictsDir);
         if (string.IsNullOrWhiteSpace(filePath)) return;
 
-        try
+        RunDictionaryWork(ct =>
         {
-            string dest = Path.Combine(_dictsDir, Path.GetFileName(filePath));
-            if (!Path.GetFullPath(filePath).Equals(Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
-                File.Copy(filePath, dest, overwrite: true);
+            string name = Path.GetFileName(filePath);
+            string dest = Path.Combine(_dictsDir, name);
+            bool alreadyInDirectory = Path.GetFullPath(filePath).Equals(Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase);
+            string? stagingDir = alreadyInDirectory ? null : Path.Combine(_dictsDir, $".import-{Guid.NewGuid():N}");
+            string importPath = stagingDir is null ? dest : Path.Combine(stagingDir, name);
+            try
+            {
+                if (stagingDir is not null)
+                {
+                    Directory.CreateDirectory(stagingDir);
+                    File.Copy(filePath, importPath);
+                }
 
-            int total = _lexicon.LoadDirectory(_dictsDir);
-            UpdateTrayTip();
-            _settingsWindow.RedrawIfVisible();
-            ShowAppNotice("导入成功", $"词库导入完成并已更新二进制高速缓存！\n当前总词条：{total:N0}", "知道了");
-        }
-        catch (Exception ex)
-        {
-            ShowAppNotice("导入失败", $"词库导入失败：\n{ex.Message}", "知道了", isError: true);
-        }
+                int entries = _lexicon.CountDictionaryEntries(importPath);
+                if (entries == 0)
+                    return new DictUpdateResult(false, 0, "文件内没有可导入的词条，请检查词库格式。");
+
+                ct.ThrowIfCancellationRequested();
+                if (stagingDir is not null) File.Move(importPath, dest, overwrite: true);
+                _lexicon.LoadDirectory(_dictsDir);
+                return new DictUpdateResult(true, 1, $"已读取 {entries:N0} 条词条。\n当前拼音词条：{_lexicon.TotalEntries:N0}");
+            }
+            finally
+            {
+                if (stagingDir is not null && Directory.Exists(stagingDir))
+                {
+                    File.Delete(importPath);
+                    Directory.Delete(stagingDir);
+                }
+            }
+        }, onlineUpdate: false, silent: false);
     }
 
     private void ShowExportTemplateDialog()
@@ -899,10 +974,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 break;
             case CmdImportDict: ShowImportDictDialog(); break;
             case CmdUpdateDictNow: TriggerDictUpdate(silent: false); break;
-            case CmdToggleAutoUpdateDict:
-                _config.AutoUpdateDicts = !_config.AutoUpdateDicts;
-                SaveConfig();
-                break;
+            case CmdToggleAutoUpdateDict: ToggleAutoUpdateFromSettings(); break;
             case CmdImportRule: ShowImportRuleDialog(); break;
             case CmdExportTemplate: ShowExportTemplateDialog(); break;
             case CmdToggleAutoStart:
@@ -1037,6 +1109,11 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 uint trayMsg = (uint)(lParam & 0xFFFF);
                 if (trayMsg == WM_LBUTTONUP) ToggleImeChinese();
                 else if (trayMsg == WM_RBUTTONUP && GetCursorPos(out var ptTray)) ShowContextMenu(ptTray.X, ptTray.Y);
+                else if (trayMsg == NIN_BALLOONUSERCLICK && _availableAppUpdate is not null)
+                {
+                    _settingsWindow.Show();
+                    CheckAppUpdateFromSettings();
+                }
                 return 0;
             }
 
@@ -1050,6 +1127,19 @@ internal sealed unsafe class ImeHostApp : IDisposable
                         ShowWindow(_hudHwnd, SW_HIDE);
                     }
                 }
+                else if (wParam == TimerDictUpdate)
+                {
+                    CheckScheduledDictUpdate();
+                }
+                else if (wParam == TimerAppUpdate)
+                {
+                    CheckScheduledAppUpdate();
+                }
+                return 0;
+
+            case WM_RUN_UI_WORK:
+                while (!_shutdown.IsCancellationRequested && _uiWork.TryDequeue(out var work))
+                    work();
                 return 0;
 
             case WM_REFRESH_UI:
@@ -1061,6 +1151,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 return 0;
 
             case WM_DESTROY:
+                _shutdown.Cancel();
+                KillTimer(hwnd, TimerDictUpdate);
+                KillTimer(hwnd, TimerAppUpdate);
+                RemoveInputFocusHooks();
                 SaveConfig();
                 _lexicon.SaveUserDict(_userDictPath);
                 _stats.SaveIfDirty(_statsPath, force: true);
@@ -1083,6 +1177,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
             case WM_LBUTTONDOWN:
             {
+                if (RefreshInputTarget() || _inputTarget.Foreground == 0) return 0;
                 int cx = GET_X_LPARAM(lParam);
                 int cy = GET_Y_LPARAM(lParam);
 
@@ -1114,7 +1209,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                         {
                             _stats.RecordCommit(text.Length, isFirstChoice: idx == 0);
                             _stats.SaveIfDirty(_statsPath);
-                            SendUnicodeText(text);
+                            SendTextToInputTarget(text);
                         }
                         RedrawHud();
                         RefreshCandidateWindow();
@@ -1155,6 +1250,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
         bool isDown = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
         bool isUp = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+        if (isDown || (isUp && kb.vkCode == VK_LSHIFT))
+            RefreshInputTarget();
 
         // 1. Live keyboard HUD highlight
         string? keyLabel = VkToHudKeyLabel(kb.vkCode);
@@ -1178,7 +1275,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     if (_engine.HasActiveComposition)
                     {
                         string? raw = _engine.CommitRawEnglish();
-                        if (!string.IsNullOrEmpty(raw)) SendUnicodeText(raw);
+                        if (!string.IsNullOrEmpty(raw)) SendTextToInputTarget(raw);
                     }
                     _engine.IsChineseMode = !_engine.IsChineseMode;
                     _engine.Clear();
@@ -1194,7 +1291,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         }
 
         // 3. Global IME key interception
-        if (!_config.ImeEnabled || !_engine.IsChineseMode || !isDown)
+        if (!_config.ImeEnabled || !_engine.IsChineseMode || !isDown || _inputTarget.Foreground == 0)
             return CallNextHookEx(_hHook, nCode, wParam, lParam);
 
         // Never intercept when Ctrl, Alt, Win, Shift, or CapsLock is active
@@ -1233,7 +1330,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 if (idx < viewState.Candidates.Count)
                 {
                     string? committed = _engine.SelectCandidate(idx);
-                    if (!string.IsNullOrEmpty(committed)) SendUnicodeText(committed);
+                    if (!string.IsNullOrEmpty(committed)) SendTextToInputTarget(committed);
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 }
@@ -1250,14 +1347,13 @@ internal sealed unsafe class ImeHostApp : IDisposable
             if (kb.vkCode >= '1' && kb.vkCode <= '9' && !shiftDown)
             {
                 int idx = (int)(kb.vkCode - '1');
-                string? committed = _engine.SelectCandidate(idx);
-                if (!string.IsNullOrEmpty(committed))
+                if (_engine.SelectCandidate(idx) is { Length: > 0 } committed)
                 {
                     _stats.RecordCommit(committed.Length, isFirstChoice: idx == 0);
                     _stats.SaveIfDirty(_statsPath);
-                    SendUnicodeText(committed);
+                    SendTextToInputTarget(committed);
+                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                 }
-                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                 return 1;
             }
 
@@ -1270,7 +1366,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     {
                         _stats.RecordCommit(committed.Length, isFirstChoice: true);
                         _stats.SaveIfDirty(_statsPath);
-                        SendUnicodeText(committed);
+                        SendTextToInputTarget(committed);
                     }
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
@@ -1278,7 +1374,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 case VK_RETURN:
                 {
                     string? raw = _engine.CommitRawEnglish();
-                    if (!string.IsNullOrEmpty(raw)) SendUnicodeText(raw);
+                    if (!string.IsNullOrEmpty(raw)) SendTextToInputTarget(raw);
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 }
@@ -1321,14 +1417,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     string? cnPunct = _textTransform.MapChinesePunctuation(ascii.Value);
                     if (cnPunct is not null)
                     {
-                        SendUnicodeText(cnPunct);
+                        SendTextToInputTarget(cnPunct);
                         return 1;
                     }
                 }
 
                 if (_config.FullWidthMode && (ascii.Value == ' ' || (ascii.Value >= 0x21 && ascii.Value <= 0x7E)))
                 {
-                    SendUnicodeText(TextTransform.ToFullWidth(ascii.Value.ToString()));
+                    SendTextToInputTarget(TextTransform.ToFullWidth(ascii.Value.ToString()));
                     return 1;
                 }
             }
@@ -1336,6 +1432,48 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
         return CallNextHookEx(_hHook, nCode, wParam, lParam);
     }
+
+    private static (nint Foreground, nint Focus) GetInputTarget()
+    {
+        nint foreground = GetForegroundWindow();
+        if (foreground == 0) return default;
+
+        uint thread = GetWindowThreadProcessId(foreground, out _);
+        var info = new GUITHREADINFO { cbSize = (uint)sizeof(GUITHREADINFO) };
+        nint focus = thread != 0 && GetGUIThreadInfo(thread, ref info) ? info.hwndFocus : 0;
+        return (foreground, focus);
+    }
+
+    private bool RefreshInputTarget()
+    {
+        var target = GetInputTarget();
+        if (target == _inputTarget) return false;
+
+        _inputTarget = target;
+        _lShiftDownAlone = false;
+        _engine.ResetInputContext();
+        _textTransform.ResetQuotes();
+        PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+        return true;
+    }
+
+    private void SendTextToInputTarget(string text)
+    {
+        if (!RefreshInputTarget() && _inputTarget.Foreground != 0)
+            SendUnicodeText(text);
+    }
+
+    private void RemoveInputFocusHooks()
+    {
+        if (_foregroundHook != 0) UnhookWinEvent(_foregroundHook);
+        if (_focusHook != 0) UnhookWinEvent(_focusHook);
+        _foregroundHook = 0;
+        _focusHook = 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void OnFocusChanged(nint hook, uint eventType, nint hwnd, int objectId, int childId, uint eventThread, uint eventTime) =>
+        _instance?.RefreshInputTarget();
 
     private static char? TryMapVkToAscii(uint vkCode, bool shift)
     {
@@ -1436,7 +1574,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public void ToggleLiveHighlightFromSettings() { _config.LiveHighlight = !_config.LiveHighlight; if (!_config.LiveHighlight) _pressedKeys.Clear(); SaveConfig(); RedrawHud(); }
     public void SetOpacityFromSettings(byte alpha) { _config.Opacity = alpha; SaveConfig(); RedrawHud(); }
     public void SetScaleFromSettings(int pct) { _config.ScalePercent = pct; SaveConfig(); RedrawHud(); }
-    public void ToggleAutoUpdateFromSettings() { _config.AutoUpdateDicts = !_config.AutoUpdateDicts; SaveConfig(); }
+    public void ToggleAutoUpdateFromSettings()
+    {
+        _config.AutoUpdateDicts = !_config.AutoUpdateDicts;
+        SaveConfig();
+        CheckScheduledDictUpdate();
+    }
     public void TriggerDictUpdateFromSettings() => TriggerDictUpdate(silent: false);
     public void ShowImportDictFromSettings() => ShowImportDictDialog();
     public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
@@ -1490,45 +1633,122 @@ internal sealed unsafe class ImeHostApp : IDisposable
         if (ans == 1) onPrimary?.Invoke();
     }
 
+    private void PostToUi(Action work)
+    {
+        if (_shutdown.IsCancellationRequested) return;
+        _uiWork.Enqueue(work);
+        PostMessageW(_hudHwnd, WM_RUN_UI_WORK, 0, 0);
+    }
+
     public void CheckAppUpdateFromSettings()
     {
-        if (_isCheckingUpdate) return;
+        if (_isCheckingUpdate)
+        {
+            _showUpdateCheckResult = true;
+            return;
+        }
+        if (_availableAppUpdate is { CanInstall: true } pending)
+        {
+            ShowAppUpdateResult(pending);
+            return;
+        }
+
+        StartAppUpdateCheck(showResult: true);
+    }
+
+    private void CheckScheduledAppUpdate()
+    {
+        if (_isCheckingUpdate)
+            SetTimer(_hudHwnd, TimerAppUpdate, HourMs, 0);
+        else
+            StartAppUpdateCheck(showResult: false);
+    }
+
+    private void StartAppUpdateCheck(bool showResult)
+    {
+        _showUpdateCheckResult = showResult;
         _isCheckingUpdate = true;
         _settingsWindow.RedrawIfVisible();
 
+        var ct = _shutdown.Token;
         _ = Task.Run(() =>
         {
+            AppUpdateCheckResult result;
             try
             {
-                var res = AppUpdater.CheckForUpdateAsync(CurrentAppVersion).GetAwaiter().GetResult();
-                _isCheckingUpdate = false;
-                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-
-                if (!res.Success)
-                {
-                    ShowAppNotice("检查更新失败", $"无法连接到 GitHub 更新服务器：\n{res.ErrorMessage}", "知道了", isError: true);
-                }
-                else if (res.HasUpdate)
-                {
-                    ShowAppNotice(
-                        $"发现新版本 v{res.LatestVersion}",
-                        $"当前版本：v{res.CurrentVersion}  →  最新版本：v{res.LatestVersion}\n\n{res.Notes}",
-                        "立即更新",
-                        () => StartDirectSelfUpdate(res),
-                        "暂不更新");
-                }
-                else
-                {
-                    ShowAppNotice("已是最新版本", $"当前小双输入法 v{res.CurrentVersion} 已是 GitHub 最新版本。", "知道了");
-                }
+                result = AppUpdater.CheckForUpdateAsync(CurrentAppVersion, ct).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
-                _isCheckingUpdate = false;
-                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-                ShowAppNotice("检查更新异常", ex.Message, "知道了", isError: true);
+                result = new AppUpdateCheckResult(false, false, CurrentAppVersion, CurrentAppVersion,
+                    "", AppUpdater.ReleasesUrl, "", ex.Message);
             }
+
+            PostToUi(() => CompleteAppUpdateCheck(result));
         });
+    }
+
+    private void CompleteAppUpdateCheck(AppUpdateCheckResult result)
+    {
+        _isCheckingUpdate = false;
+        bool shouldRetrySoon = !result.Success || (result.HasUpdate && !result.CanInstall);
+        SetTimer(_hudHwnd, TimerAppUpdate, shouldRetrySoon ? HourMs : AppUpdateCheckIntervalMs, 0);
+        if (result.Success) _availableAppUpdate = result.HasUpdate ? result : null;
+        _settingsWindow.RedrawIfVisible();
+
+        if (_showUpdateCheckResult)
+        {
+            ShowAppUpdateResult(result);
+            if (result.HasUpdate) _lastNotifiedVersion = result.LatestVersion;
+        }
+        else if (result.HasUpdate && _lastNotifiedVersion != result.LatestVersion &&
+            ShowAppUpdateNotification(result.LatestVersion))
+        {
+            _lastNotifiedVersion = result.LatestVersion;
+        }
+    }
+
+    private void ShowAppUpdateResult(AppUpdateCheckResult result)
+    {
+        if (!result.Success)
+        {
+            ShowAppNotice("检查更新失败", $"无法连接到更新服务器：\n{result.ErrorMessage}", "知道了", isError: true);
+        }
+        else if (result.HasUpdate)
+        {
+            string details = $"当前版本：v{result.CurrentVersion}  →  最新版本：v{result.LatestVersion}\n\n{result.Notes}";
+            if (!result.CanInstall)
+                details += "\n\n暂时无法获取安装包校验信息，请前往 GitHub 发布页下载。";
+
+            ShowAppNotice($"发现新版本 v{result.LatestVersion}", details,
+                result.CanInstall ? "立即更新" : "打开发布页",
+                result.CanInstall ? () => StartDirectSelfUpdate(result) : () => OpenReleasePage(result.ReleasePageUrl),
+                "暂不更新");
+        }
+        else
+        {
+            ShowAppNotice("已是最新版本", $"当前小双输入法 v{result.CurrentVersion} 已是最新版本。", "知道了");
+        }
+    }
+
+    private void OpenReleasePage(string releasePage)
+    {
+        try
+        {
+            using var browser = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = releasePage,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            ShowAppNotice("无法打开发布页", ex.Message, "知道了", isError: true);
+        }
     }
 
     private void StartDirectSelfUpdate(AppUpdateCheckResult res)
@@ -1537,67 +1757,68 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _isCheckingUpdate = true;
         _settingsWindow.ShowModalDialog($"正在更新到 v{res.LatestVersion}", "正在连接下载服务器，请稍候...", primaryLabel: "");
 
+        var ct = _shutdown.Token;
         _ = Task.Run(() =>
         {
             try
             {
                 var (ok, installerPath, err) = AppUpdater.DownloadInstallerAsync(
-                    res.DownloadUrl,
-                    res.LatestVersion,
-                    pct =>
+                    res, pct => PostToUi(() =>
                     {
-                        _settingsWindow.ShowModalDialog(
-                            $"正在下载新版本 v{res.LatestVersion}",
-                            $"下载进度：{pct}%\n\n下载完成后将自动静默安装并重启小双输入法。",
-                            primaryLabel: "");
-                        PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-                    }).GetAwaiter().GetResult();
+                        if (_settingsWindow.IsVisible)
+                            _settingsWindow.ShowModalDialog($"正在下载新版本 v{res.LatestVersion}",
+                                $"下载进度：{pct}%\n\n校验通过后将启动安装程序。", primaryLabel: "");
+                    }), ct).GetAwaiter().GetResult();
 
-                _isCheckingUpdate = false;
-
-                if (ok && !string.IsNullOrEmpty(installerPath))
+                PostToUi(() =>
                 {
-                    _settingsWindow.ShowModalDialog($"下载完成", "正在启动自动升级程序，小双输入法将自动重启...", primaryLabel: "");
-                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    if (ok && installerPath is not null)
                     {
-                        FileName = installerPath,
-                        Arguments = "/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
-                        UseShellExecute = true
-                    });
+                        LaunchInstaller(installerPath);
+                        return;
+                    }
 
-                    // Gracefully exit current instance so installer replaces files cleanly
-                    PostMessageW(_hudHwnd, WM_CLOSE, 0, 0);
-                }
-                else
-                {
-                    ShowAppNotice(
-                        "自动下载失败",
-                        $"自动下载安装包失败：{err}\n\n你可以点击下方按钮打开 GitHub 页面手动下载。",
-                        "网页下载",
-                        () => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-                        {
-                            FileName = res.ReleasePageUrl,
-                            UseShellExecute = true
-                        }),
-                        "关闭",
-                        isError: true);
-                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-                }
+                    _isCheckingUpdate = false;
+                    ShowAppNotice("自动下载失败", $"自动下载安装包失败：{err}",
+                        "打开发布页", () => OpenReleasePage(res.ReleasePageUrl), "关闭", isError: true);
+                });
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             catch (Exception ex)
             {
-                _isCheckingUpdate = false;
-                ShowAppNotice("更新异常", ex.Message, "知道了", isError: true);
-                PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                PostToUi(() =>
+                {
+                    _isCheckingUpdate = false;
+                    ShowAppNotice("更新异常", ex.Message, "知道了", isError: true);
+                });
             }
         });
     }
 
+    private void LaunchInstaller(string installerPath)
+    {
+        try
+        {
+            using var installer = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = installerPath,
+                Arguments = "/SILENT /CLOSEAPPLICATIONS /NORESTART",
+                UseShellExecute = true
+            }) ?? throw new InvalidOperationException("无法启动安装程序。");
+            PostMessageW(_hudHwnd, WM_CLOSE, 0, 0);
+        }
+        catch (Exception ex)
+        {
+            _isCheckingUpdate = false;
+            ShowAppNotice("更新异常", ex.Message, "知道了", isError: true);
+        }
+    }
+
     public void Dispose()
     {
+        _shutdown.Cancel();
         UninstallKeyboardHook();
+        RemoveInputFocusHooks();
         RemoveTrayIcon();
         if (_hTrayIconCn != 0) DestroyIcon(_hTrayIconCn);
         if (_hTrayIconCnYx != 0) DestroyIcon(_hTrayIconCnYx);
@@ -1607,5 +1828,6 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _hudRenderer.Dispose();
         _candRenderer.Dispose();
         _lexicon.Dispose();
+        _shutdown.Dispose();
     }
 }

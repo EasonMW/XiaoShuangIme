@@ -1,5 +1,7 @@
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using ShuangpinIme.Core.Models;
 
@@ -13,15 +15,13 @@ public sealed record AppUpdateCheckResult(
     string Notes,
     string ReleasePageUrl,
     string DownloadUrl,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    string? InstallerSha256 = null,
+    long InstallerSize = 0)
+{
+    public bool CanInstall => InstallerSha256 is not null && InstallerSize > 0 && DownloadUrl.Length > 0;
+}
 
-/// <summary>
-/// Checks GitHub (EasonMW/XiaoShuangIme) for software updates.
-/// Priority:
-/// 1. GitHub Releases API (real-time, zero CDN cache delay)
-/// 2. raw.githubusercontent.com version.json with cache-busting timestamp
-/// 3. jsDelivr CDN fallback
-/// </summary>
 public static class AppUpdater
 {
     public const string RepoOwner = "EasonMW";
@@ -29,164 +29,237 @@ public static class AppUpdater
     public const string ReleasesUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
 
     private const string ReleasesApiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
+    private const string ManifestName = "update.json";
+    private const string ReleaseTagUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/tag/";
+    private const string ReleaseDownloadUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/";
 
     public static async Task<AppUpdateCheckResult> CheckForUpdateAsync(string currentVersion, CancellationToken ct = default)
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater/1.6");
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15)
+        };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater");
         http.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
 
-        string? lastErr = null;
+        return await CheckForUpdateAsync(http, currentVersion, ct);
+    }
 
-        // 1. Real-time GitHub Releases API
+    internal static async Task<AppUpdateCheckResult> CheckForUpdateAsync(HttpClient http, string currentVersion, CancellationToken ct = default)
+    {
+        string? lastError = null;
+        try
+        {
+            var manifest = await GetReleaseManifestAsync(http, ct);
+            if (manifest is not null &&
+                Version.TryParse(manifest.Version, out var latest) &&
+                IsSha256(manifest.Sha256) && manifest.Size > 0)
+            {
+                return CreateUpdateResult(currentVersion, $"v{latest}", latest, manifest.Notes,
+                    manifest.Sha256, manifest.Size);
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            lastError = ex.Message;
+        }
+
+        // Releases published before the manifest was introduced still expose a digest through the API.
         try
         {
             string json = await http.GetStringAsync(ReleasesApiUrl, ct);
             var rel = JsonSerializer.Deserialize(json, CoreJsonContext.Default.GitHubReleaseInfo);
-            if (rel is not null && !string.IsNullOrWhiteSpace(rel.TagName))
+            if (rel is not null && Version.TryParse(rel.TagName.TrimStart('v', 'V'), out var latest))
             {
-                string ver = rel.TagName.TrimStart('v', 'V');
-                bool hasUpdate = CompareVersions(ver, currentVersion) > 0;
-                string notes = string.IsNullOrWhiteSpace(rel.Body) ? $"GitHub Release {rel.TagName}" : rel.Body.Trim();
-                if (notes.Length > 240) notes = notes[..240] + "...";
-                string pageUrl = !string.IsNullOrWhiteSpace(rel.HtmlUrl) ? rel.HtmlUrl : ReleasesUrl;
-                string dlUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{ver}/XiaoShuangIme_Setup_{ver}.exe";
-                return new AppUpdateCheckResult(true, hasUpdate, currentVersion, ver, notes, pageUrl, dlUrl);
+                string installerName = GetInstallerName(latest);
+                var asset = rel.Assets.FirstOrDefault(asset => asset.Name == installerName);
+                string? digest = asset?.Digest is { } value && value.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                    ? value["sha256:".Length..] : null;
+
+                return CreateUpdateResult(currentVersion, rel.TagName, latest, rel.Body, digest, asset?.Size ?? 0);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            lastErr = ex.Message;
+            lastError = ex.Message;
         }
 
-        // 2. Fallback: raw.githubusercontent.com (with cache-buster) -> jsDelivr
-        long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        string[] fallbackUrls =
-        [
-            $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/main/version.json?t={ts}",
-            $"https://cdn.jsdelivr.net/gh/{RepoOwner}/{RepoName}@main/version.json"
-        ];
-
-        foreach (var url in fallbackUrls)
+        // A published tag can still be offered for manual download when its digest is unavailable.
+        try
         {
-            try
+            using var response = await http.GetAsync(ReleasesUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            var location = response.Headers.Location;
+            if (IsRedirect(response.StatusCode) && location is not null)
             {
-                string json = await http.GetStringAsync(url, ct);
-                var info = JsonSerializer.Deserialize(json, CoreJsonContext.Default.AppVersionInfo);
-                if (info is null || string.IsNullOrWhiteSpace(info.Version)) continue;
-
-                string ver = info.Version.TrimStart('v', 'V');
-                bool hasUpdate = CompareVersions(ver, currentVersion) > 0;
-                string dlUrl = !string.IsNullOrWhiteSpace(info.DownloadUrl)
-                    ? info.DownloadUrl
-                    : $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{ver}/XiaoShuangIme_Setup_{ver}.exe";
-
-                return new AppUpdateCheckResult(true, hasUpdate, currentVersion, ver, info.Notes, ReleasesUrl, dlUrl);
-            }
-            catch (Exception ex)
-            {
-                lastErr = ex.Message;
+                var target = new Uri(new Uri(ReleasesUrl), location);
+                if (target.AbsoluteUri.StartsWith(ReleaseTagUrl, StringComparison.Ordinal))
+                {
+                    string tag = target.AbsoluteUri[ReleaseTagUrl.Length..];
+                    if (Version.TryParse(tag.TrimStart('v', 'V'), out var latest))
+                        return CreateUpdateResult(currentVersion, tag, latest, "");
+                }
             }
         }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            lastError = ex.Message;
+        }
 
-        return new AppUpdateCheckResult(false, false, currentVersion, currentVersion, "", ReleasesUrl, "", lastErr ?? "无法连接更新服务器");
+        return new AppUpdateCheckResult(false, false, currentVersion, currentVersion, "", ReleasesUrl, "",
+            lastError ?? "无法连接更新服务器");
+    }
+
+    private static async Task<AppReleaseManifest?> GetReleaseManifestAsync(HttpClient http, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var source = new Uri($"{ReleasesUrl}/download/{ManifestName}");
+        for (int redirectCount = 0; redirectCount <= 3; redirectCount++)
+        {
+            using var response = await http.GetAsync(source, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (IsRedirect(response.StatusCode) && response.Headers.Location is { } location)
+            {
+                source = new Uri(source, location);
+                if (source.Scheme != Uri.UriSchemeHttps || !source.IsDefaultPort || source.UserInfo.Length != 0)
+                    return null;
+
+                bool isRepoManifest = source.Host == "github.com" &&
+                    source.AbsoluteUri.StartsWith(ReleaseDownloadUrl, StringComparison.Ordinal) &&
+                    source.AbsolutePath.EndsWith($"/{ManifestName}", StringComparison.Ordinal);
+                if (!isRepoManifest && source.Host is not ("release-assets.githubusercontent.com" or "objects.githubusercontent.com"))
+                    return null;
+
+                continue;
+            }
+
+            if (!response.IsSuccessStatusCode) return null;
+            await response.Content.LoadIntoBufferAsync(65_536, timeout.Token);
+            string json = await response.Content.ReadAsStringAsync(timeout.Token);
+            return JsonSerializer.Deserialize(json, CoreJsonContext.Default.AppReleaseManifest);
+        }
+
+        return null;
+    }
+
+    private static AppUpdateCheckResult CreateUpdateResult(string currentVersion, string tag, Version latest,
+        string notes, string? digest = null, long size = 0)
+    {
+        notes = string.IsNullOrWhiteSpace(notes) ? $"GitHub Release {tag}" : notes.Trim();
+        if (notes.Length > 240) notes = notes[..240] + "…";
+        bool canInstall = IsSha256(digest) && size > 0;
+        return new AppUpdateCheckResult(true, IsNewer(latest, currentVersion), currentVersion, latest.ToString(), notes,
+            ReleaseTagUrl + tag, canInstall ? $"{ReleaseDownloadUrl}{tag}/{GetInstallerName(latest)}" : "",
+            InstallerSha256: canInstall ? digest : null, InstallerSize: size);
     }
 
     public static async Task<(bool Success, string? InstallerPath, string? Error)> DownloadInstallerAsync(
-        string downloadUrl,
-        string version,
-        Action<int>? onProgress = null,
-        CancellationToken ct = default)
+        AppUpdateCheckResult update, Action<int>? onProgress = null, CancellationToken ct = default)
     {
-        string safeVer = version.TrimStart('v', 'V');
-        string destPath = Path.Combine(Path.GetTempPath(), $"XiaoShuangIme_Setup_{safeVer}.exe");
-        string tmpPath = destPath + ".tmp";
+        using var http = new HttpClient();
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater");
+        return await DownloadInstallerAsync(http, update, onProgress, ct);
+    }
 
+    internal static async Task<(bool Success, string? InstallerPath, string? Error)> DownloadInstallerAsync(
+        HttpClient http, AppUpdateCheckResult update, Action<int>? onProgress = null, CancellationToken ct = default)
+    {
+        if (!update.CanInstall || !update.HasUpdate)
+            return (false, null, "GitHub 未提供可验证的安装包，请前往发布页下载。");
+
+        byte[] expectedHash = Convert.FromHexString(update.InstallerSha256!);
+        string downloadUrl = update.DownloadUrl;
         string[] candidateUrls =
         [
             downloadUrl,
             $"https://ghfast.top/{downloadUrl}",
             $"https://gh-proxy.com/{downloadUrl}"
         ];
-
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("XiaoShuangIme-Updater/1.7");
-
-        string? lastErr = null;
-        foreach (var url in candidateUrls)
+        var workDir = Directory.CreateTempSubdirectory("XiaoShuangIme-update-");
+        string partialPath = Path.Combine(workDir.FullName, "installer.download");
+        string installerPath = Path.Combine(workDir.FullName, "XiaoShuangIme_Setup.exe");
+        string? lastError = null;
+        try
         {
-            try
+            foreach (string url in candidateUrls)
             {
-                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (!resp.IsSuccessStatusCode)
+                ct.ThrowIfCancellationRequested();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromMinutes(3));
+                try
                 {
-                    lastErr = $"HTTP {(int)resp.StatusCode}";
-                    continue;
-                }
-
-                long total = resp.Content.Headers.ContentLength ?? -1;
-                long downloaded = 0;
-                int lastPct = -1;
-
-                await using (var src = await resp.Content.ReadAsStreamAsync(ct))
-                await using (var dst = File.Create(tmpPath))
-                {
-                    byte[] buffer = new byte[65536];
-                    int read;
-                    while ((read = await src.ReadAsync(buffer, ct)) > 0)
+                    using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                    response.EnsureSuccessStatusCode();
+                    if (response.Content.Headers.ContentLength is long contentLength && contentLength != update.InstallerSize)
                     {
-                        await dst.WriteAsync(buffer.AsMemory(0, read), ct);
-                        downloaded += read;
-                        if (total > 0)
+                        lastError = "安装包大小与 GitHub 发布记录不一致。";
+                        continue;
+                    }
+
+                    long downloaded = 0;
+                    int lastPercent = -1;
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    await using (var source = await response.Content.ReadAsStreamAsync(timeout.Token))
+                    await using (var target = File.Create(partialPath))
+                    {
+                        byte[] buffer = new byte[65536];
+                        int read;
+                        while ((read = await source.ReadAsync(buffer.AsMemory(), timeout.Token)) > 0)
                         {
-                            int pct = (int)Math.Clamp(downloaded * 100L / total, 0, 100);
-                            if (pct != lastPct)
+                            downloaded += read;
+                            if (downloaded > update.InstallerSize) break;
+                            hash.AppendData(buffer.AsSpan(0, read));
+                            await target.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+                            int percent = (int)Math.Min(99, downloaded * 100.0 / update.InstallerSize);
+                            if (percent != lastPercent)
                             {
-                                lastPct = pct;
-                                onProgress?.Invoke(pct);
+                                lastPercent = percent;
+                                onProgress?.Invoke(percent);
                             }
                         }
                     }
-                }
 
-                // Verify PE header ("MZ") and reasonable installer size (> 1MB)
-                var fi = new FileInfo(tmpPath);
-                if (fi.Length > 1024 * 1024)
-                {
-                    byte[] hdr = new byte[2];
-                    using (var check = File.OpenRead(tmpPath))
-                        _ = check.Read(hdr, 0, 2);
-
-                    if (hdr[0] == (byte)'M' && hdr[1] == (byte)'Z')
+                    if (downloaded != update.InstallerSize || !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), expectedHash))
                     {
-                        File.Move(tmpPath, destPath, overwrite: true);
-                        onProgress?.Invoke(100);
-                        return (true, destPath, null);
+                        lastError = "安装包 SHA-256 校验失败。";
+                        continue;
                     }
-                }
 
-                lastErr = "下载的安装包校验失败";
-            }
-            catch (Exception ex)
-            {
-                lastErr = ex.Message;
-            }
-            finally
-            {
-                if (File.Exists(tmpPath))
-                {
-                    try { File.Delete(tmpPath); } catch { }
+                    ct.ThrowIfCancellationRequested();
+                    onProgress?.Invoke(100);
+                    File.Move(partialPath, installerPath);
+                    return (true, installerPath, null);
                 }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    lastError = ex is OperationCanceledException ? "下载安装包超时。" : ex.Message;
+                }
+            }
+
+            return (false, null, lastError ?? "下载失败");
+        }
+        finally
+        {
+            if (!File.Exists(installerPath))
+            {
+                try
+                {
+                    File.Delete(partialPath);
+                    workDir.Delete();
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
-
-        return (false, null, lastErr ?? "下载失败");
     }
 
-    private static int CompareVersions(string a, string b)
-    {
-        var va = Version.TryParse(a.TrimStart('v', 'V'), out var pa) ? pa : new Version(0, 0, 0);
-        var vb = Version.TryParse(b.TrimStart('v', 'V'), out var pb) ? pb : new Version(0, 0, 0);
-        return va.CompareTo(vb);
-    }
+    private static bool IsRedirect(HttpStatusCode status) =>
+        status is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
+    private static string GetInstallerName(Version version) => $"XiaoShuangIme_Setup_{version}.exe";
+
+    private static bool IsSha256(string? hex) => hex is { Length: 64 } && hex.All(Uri.IsHexDigit);
+
+    private static bool IsNewer(Version latest, string currentVersion) =>
+        !Version.TryParse(currentVersion.TrimStart('v', 'V'), out var current) || latest > current;
 }

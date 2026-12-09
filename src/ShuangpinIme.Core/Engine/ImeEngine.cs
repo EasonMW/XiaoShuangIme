@@ -45,6 +45,12 @@ public sealed class ImeEngine
         _isAssociationMode = false;
     }
 
+    public void ResetInputContext()
+    {
+        Clear();
+        _lastCommittedWord = null;
+    }
+
     public void DismissAssociation()
     {
         if (_isAssociationMode)
@@ -126,6 +132,8 @@ public sealed class ImeEngine
 
     public string? SelectCandidate(int indexOnPage)
     {
+        if (indexOnPage < 0 || indexOnPage >= PageSize) return null;
+
         int globalIdx = _pageIndex * PageSize + indexOnPage;
         if (globalIdx < 0 || globalIdx >= _allCandidates.Count) return null;
 
