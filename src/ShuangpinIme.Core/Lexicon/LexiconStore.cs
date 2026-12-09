@@ -526,6 +526,9 @@ public sealed class LexiconStore : IDisposable
         }
         finally
         {
+            // The build's temporary dictionaries and buffers are no longer referenced.
+            // Return their heap pages after a rebuild, outside the lookup lock.
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             if (File.Exists(stagingPath)) File.Delete(stagingPath);
         }
     }
