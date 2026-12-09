@@ -10,6 +10,7 @@ publish/
 # Runtime data & large dictionary caches (auto-downloaded in CI & runtime)
 config.json
 user_dict.json
+typing_stats.json
 dicts/*.yaml
 dicts/*.scel
 dicts/lexicon.bin

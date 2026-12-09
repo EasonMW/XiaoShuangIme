@@ -9,8 +9,12 @@ internal sealed unsafe class CandidateRenderer : IDisposable
 {
     private nint _fontFamilyUi;
     private readonly List<(RectF Bounds, int Index)> _candidateHits = [];
+    private RectF _prevPageHit;
+    private RectF _nextPageHit;
 
     public IReadOnlyList<(RectF Bounds, int Index)> CandidateHits => _candidateHits;
+    public RectF PrevPageHit => _prevPageHit;
+    public RectF NextPageHit => _nextPageHit;
 
     public CandidateRenderer()
     {
@@ -104,6 +108,8 @@ internal sealed unsafe class CandidateRenderer : IDisposable
     private void DrawCandidateBar(nint g, int width, int height, float s, ImeViewState state, bool showShapeSetting)
     {
         _candidateHits.Clear();
+        _prevPageHit = default;
+        _nextPageHit = default;
 
         GdipCreateFont(_fontFamilyUi, 13.5f * s, FontStyleBold, UnitPixel, out nint fontPreedit);
         GdipCreateFont(_fontFamilyUi, 10.5f * s, FontStyleRegular, UnitPixel, out nint fontBadge);
@@ -118,13 +124,16 @@ internal sealed unsafe class CandidateRenderer : IDisposable
             FillRoundedRect(g, Argb(246, 22, 26, 38), m, m, width - m * 2, height - m * 2, 11f * s);
             DrawRoundedRect(g, Argb(150, 96, 155, 245), 1.2f * s, m, m, width - m * 2, height - m * 2, 11f * s);
 
-            // Top row: preedit + mode/page indicator
+            // Top row: preedit + mode + clickable ◀ 1/N ▶ page controls
             float padX = 12f * s;
-            var preeditRect = new RectF(padX, 6f * s, width - padX * 2 - 145f * s, 22f * s);
+            float rightControlsW = 148f * s;
+            var preeditRect = new RectF(padX, 6f * s, width - padX * 2 - rightControlsW, 22f * s);
             uint preeditColor = state.IsAssociationMode ? Argb(255, 251, 191, 36) : Argb(255, 125, 211, 252);
             DrawText(g, state.PreeditDisplay, fontPreedit, preeditColor, preeditRect, StringAlignmentNear, StringAlignmentCenter);
 
             int totalPages = Math.Max(1, (state.TotalCandidates + state.PageSize - 1) / state.PageSize);
+            bool hasPrev = state.PageIndex > 0;
+            bool hasNext = state.PageIndex + 1 < totalPages;
             string modeLabel = state.InputMode switch
             {
                 InputMode.HybridShuangpinAndQuanpin => "双+全",
@@ -135,9 +144,26 @@ internal sealed unsafe class CandidateRenderer : IDisposable
                 InputMode.WubiAndPinyin => "五+拼",
                 _ => ""
             };
-            string rightInfo = $"{modeLabel} · {state.PageIndex + 1}/{totalPages}  [/]翻页";
-            var infoRect = new RectF(width - padX - 150f * s, 6f * s, 150f * s, 22f * s);
-            DrawText(g, rightInfo, fontBadge, Argb(180, 175, 192, 220), infoRect, StringAlignmentFar, StringAlignmentCenter);
+
+            float btnW = 20f * s;
+            float btnH = 20f * s;
+            float btnY = 7f * s;
+            var nextRect = new RectF(width - padX - btnW, btnY, btnW, btnH);
+            var pageRect = new RectF(nextRect.X - 36f * s, btnY, 34f * s, btnH);
+            var prevRect = new RectF(pageRect.X - btnW - 2f * s, btnY, btnW, btnH);
+            var modeRect = new RectF(prevRect.X - 48f * s, btnY, 44f * s, btnH);
+
+            DrawText(g, modeLabel, fontBadge, Argb(175, 165, 185, 215), modeRect, StringAlignmentFar, StringAlignmentCenter);
+
+            FillRoundedRect(g, hasPrev ? Argb(170, 52, 64, 92) : Argb(80, 35, 42, 58), prevRect.X, prevRect.Y, prevRect.Width, prevRect.Height, 5f * s);
+            DrawText(g, "◀", fontBadge, hasPrev ? Argb(255, 235, 244, 255) : Argb(100, 148, 163, 184), prevRect, StringAlignmentCenter, StringAlignmentCenter);
+            if (hasPrev) _prevPageHit = prevRect;
+
+            DrawText(g, $"{state.PageIndex + 1}/{totalPages}", fontBadge, Argb(210, 200, 214, 235), pageRect, StringAlignmentCenter, StringAlignmentCenter);
+
+            FillRoundedRect(g, hasNext ? Argb(170, 52, 64, 92) : Argb(80, 35, 42, 58), nextRect.X, nextRect.Y, nextRect.Width, nextRect.Height, 5f * s);
+            DrawText(g, "▶", fontBadge, hasNext ? Argb(255, 235, 244, 255) : Argb(100, 148, 163, 184), nextRect, StringAlignmentCenter, StringAlignmentCenter);
+            if (hasNext) _nextPageHit = nextRect;
 
             // Divider
             GdipCreatePen1(Argb(55, 148, 163, 184), 1f * s, UnitPixel, out nint pen);

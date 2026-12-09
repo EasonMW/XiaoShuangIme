@@ -5,6 +5,7 @@ using ShuangpinIme.Core.Engine;
 using ShuangpinIme.Core.Lexicon;
 using ShuangpinIme.Core.Models;
 using ShuangpinIme.Core.Schemes;
+using ShuangpinIme.Core.Stats;
 using ShuangpinIme.Core.Text;
 using ShuangpinIme.Core.Updater;
 using ShuangpinIme.Windows.Native;
@@ -80,6 +81,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private readonly string _dictsDir;
     private readonly string _configPath;
     private readonly string _userDictPath;
+    private readonly string _statsPath;
 
     private readonly AppConfig _config;
     private readonly LexiconStore _lexicon;
@@ -89,6 +91,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private readonly CandidateRenderer _candRenderer;
     private readonly SettingsWindow _settingsWindow;
     private readonly TextTransform _textTransform = new();
+    private readonly TypingStatsTracker _stats = new();
     private readonly HashSet<string> _pressedKeys = new(StringComparer.OrdinalIgnoreCase);
 
     public AppConfig Config => _config;
@@ -126,7 +129,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private bool _lShiftDownAlone;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
-    private const string CurrentAppVersion = "1.5.1";
+    private const string CurrentAppVersion = "1.6.0";
 
     public ImeHostApp()
     {
@@ -137,6 +140,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _dictsDir = Path.Combine(_baseDir, "dicts");
         _configPath = Path.Combine(_baseDir, "config.json");
         _userDictPath = Path.Combine(_baseDir, "user_dict.json");
+        _statsPath = Path.Combine(_baseDir, "typing_stats.json");
+        _stats.Load(_statsPath);
 
         Directory.CreateDirectory(_schemesDir);
         Directory.CreateDirectory(_dictsDir);
@@ -391,12 +396,16 @@ internal sealed unsafe class ImeHostApp : IDisposable
     private void RedrawHud()
     {
         if (_hudHwnd == 0 || !_hudVisible) return;
+        var score = _stats.GetSummary();
+        string? statChip = score.SessionChars > 0
+            ? $"速度 {score.CurrentCpm}字/分 · 准确 {score.AccuracyPercent:F0}% · 评级 {score.Grade}"
+            : null;
         _hudRenderer.RenderToLayeredWindow(
             _hudHwnd, _hudX, _hudY, GetEffectiveScale(), _config.Opacity,
             _engine.ActiveScheme, _schemes, _pressedKeys,
             _config.ClickThrough, _config.LiveHighlight,
             _config.ImeEnabled, _engine.IsChineseMode, _config.ShowShapeHintsOnHud,
-            _engine.InputMode);
+            _engine.InputMode, statChip);
     }
 
     private void RefreshCandidateWindow()
@@ -1044,6 +1053,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
             case WM_DESTROY:
                 SaveConfig();
                 _lexicon.SaveUserDict(_userDictPath);
+                _stats.SaveIfDirty(_statsPath, force: true);
                 UninstallKeyboardHook();
                 UnregisterGlobalHotkeys();
                 RemoveTrayIcon();
@@ -1065,18 +1075,61 @@ internal sealed unsafe class ImeHostApp : IDisposable
             {
                 int cx = GET_X_LPARAM(lParam);
                 int cy = GET_Y_LPARAM(lParam);
+
+                var prevHit = _candRenderer.PrevPageHit;
+                if (prevHit.Width > 0 && cx >= prevHit.X && cx <= prevHit.X + prevHit.Width &&
+                    cy >= prevHit.Y && cy <= prevHit.Y + prevHit.Height)
+                {
+                    _engine.PrevPage();
+                    RefreshCandidateWindow();
+                    return 0;
+                }
+
+                var nextHit = _candRenderer.NextPageHit;
+                if (nextHit.Width > 0 && cx >= nextHit.X && cx <= nextHit.X + nextHit.Width &&
+                    cy >= nextHit.Y && cy <= nextHit.Y + nextHit.Height)
+                {
+                    _engine.NextPage();
+                    RefreshCandidateWindow();
+                    return 0;
+                }
+
                 foreach (var (bounds, idx) in _candRenderer.CandidateHits)
                 {
                     if (cx >= bounds.X && cx <= bounds.X + bounds.Width &&
                         cy >= bounds.Y && cy <= bounds.Y + bounds.Height)
                     {
                         string? text = _engine.SelectCandidate(idx);
-                        if (!string.IsNullOrEmpty(text)) SendUnicodeText(text);
+                        if (!string.IsNullOrEmpty(text))
+                        {
+                            _stats.RecordCommit(text.Length, isFirstChoice: idx == 0);
+                            _stats.SaveIfDirty(_statsPath);
+                            SendUnicodeText(text);
+                        }
+                        RedrawHud();
                         RefreshCandidateWindow();
+                        _settingsWindow.RedrawIfVisible();
                         return 0;
                     }
                 }
                 return 0;
+            }
+
+            case WM_SETCURSOR:
+            {
+                if (GetCursorPos(out var ptC) && ScreenToClient(hwnd, ref ptC))
+                {
+                    bool over = _candRenderer.CandidateHits.Any(h =>
+                        ptC.X >= h.Bounds.X && ptC.X <= h.Bounds.X + h.Bounds.Width &&
+                        ptC.Y >= h.Bounds.Y && ptC.Y <= h.Bounds.Y + h.Bounds.Height);
+                    var pH = _candRenderer.PrevPageHit;
+                    var nH = _candRenderer.NextPageHit;
+                    if (!over && pH.Width > 0 && ptC.X >= pH.X && ptC.X <= pH.X + pH.Width && ptC.Y >= pH.Y && ptC.Y <= pH.Y + pH.Height) over = true;
+                    if (!over && nH.Width > 0 && ptC.X >= nH.X && ptC.X <= nH.X + nH.Width && ptC.Y >= nH.Y && ptC.Y <= nH.Y + nH.Height) over = true;
+                    SetCursor(LoadCursorW(0, over ? IDC_HAND : IDC_ARROW));
+                    return 1;
+                }
+                break;
             }
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1144,6 +1197,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         // Letter keys a-z
         if (kb.vkCode >= 'A' && kb.vkCode <= 'Z' && !shiftDown && !capsOn)
         {
+            _stats.RecordKeystroke();
             _engine.ProcessChar((char)('a' + (kb.vkCode - 'A')));
             PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
             return 1; // swallow key
@@ -1152,6 +1206,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
         // Semicolon key for Microsoft Shuangpin (ing) while composing
         if (kb.vkCode == VK_OEM_1 && !shiftDown && _engine.ActiveScheme.ShowSemicolonKey && _engine.HasActiveComposition)
         {
+            _stats.RecordKeystroke();
             _engine.ProcessChar(';');
             PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
             return 1;
@@ -1186,7 +1241,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
             {
                 int idx = (int)(kb.vkCode - '1');
                 string? committed = _engine.SelectCandidate(idx);
-                if (!string.IsNullOrEmpty(committed)) SendUnicodeText(committed);
+                if (!string.IsNullOrEmpty(committed))
+                {
+                    _stats.RecordCommit(committed.Length, isFirstChoice: idx == 0);
+                    _stats.SaveIfDirty(_statsPath);
+                    SendUnicodeText(committed);
+                }
                 PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                 return 1;
             }
@@ -1196,7 +1256,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 case VK_SPACE:
                 {
                     string? committed = _engine.CommitHighlighted() ?? _engine.CommitRawEnglish();
-                    if (!string.IsNullOrEmpty(committed)) SendUnicodeText(committed);
+                    if (!string.IsNullOrEmpty(committed))
+                    {
+                        _stats.RecordCommit(committed.Length, isFirstChoice: true);
+                        _stats.SaveIfDirty(_statsPath);
+                        SendUnicodeText(committed);
+                    }
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 }
@@ -1208,6 +1273,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     return 1;
                 }
                 case VK_BACK:
+                    _stats.RecordBackspace();
                     _engine.Backspace();
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
@@ -1365,6 +1431,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
     public void ShowImportDictFromSettings() => ShowImportDictDialog();
     public void ShowImportRuleFromSettings() => ShowImportRuleDialog();
     public void ShowExportRuleFromSettings() => ShowExportTemplateDialog();
+    public TypingScoreSummary GetTypingScore() => _stats.GetSummary();
+
+    public void ResetTypingStatsFromSettings()
+    {
+        _stats.ResetSession();
+        RedrawHud();
+    }
+
     public void ToggleImeEnabledFromSettings() { _config.ImeEnabled = !_config.ImeEnabled; _engine.Clear(); UpdateTrayTip(); SaveConfig(); RedrawHud(); RefreshCandidateWindow(); }
 
     public void ToggleChinesePunctuationFromSettings()

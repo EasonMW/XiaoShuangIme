@@ -189,6 +189,15 @@ if (Directory.Exists(dictsDir))
     bigEng.Clear(); foreach (char c in "sh") bigEng.ProcessChar(c);
     var stSh = bigEng.GetViewState();
     Assert(stSh.TotalCandidates >= 20, "双声母 sh 多页候选", $"total={stSh.TotalCandidates}, page1={string.Join(",", stSh.Candidates.Select(c => c.Text))}");
+
+    // Test TypingStatsTracker speed, accuracy & rating
+    var tracker = new ShuangpinIme.Core.Stats.TypingStatsTracker();
+    for (int i = 0; i < 20; i++) tracker.RecordKeystroke();
+    tracker.RecordBackspace();
+    tracker.RecordCommit(10, isFirstChoice: true);
+    var summary = tracker.GetSummary();
+    Assert(summary.SessionChars == 10 && summary.AccuracyPercent > 90 && summary.FirstChoicePercent == 100 && summary.OverallScore > 0 && summary.Grade != "-",
+        "打字速度与准确率评分系统", $"cpm={summary.CurrentCpm}, acc={summary.AccuracyPercent}, score={summary.OverallScore}, grade={summary.Grade}");
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

@@ -32,7 +32,8 @@ internal enum SettingsAction
     ToggleChinesePunctuation,
     ToggleFullWidth,
     ToggleTraditional,
-    CheckAppUpdate
+    CheckAppUpdate,
+    ResetTypingStats
 }
 
 internal readonly struct SettingsHit
@@ -75,7 +76,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
     private int _dragOffX;
     private int _dragOffY;
 
-    private static readonly string[] TabNames = ["输入方案", "键盘与外观", "词库与更新", "系统与常规"];
+    private static readonly string[] TabNames = ["输入方案", "键盘与外观", "打字评分", "词库与更新", "系统与常规"];
     private static readonly (InputMode Mode, string Title, string Sub)[] ModeCards =
     [
         (InputMode.HybridShuangpinAndQuanpin, "双拼 + 全拼混输", "同时支持双拼与全拼"),
@@ -259,7 +260,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             FillRoundedRect(g, Argb(255, 37, 99, 235), 16f * s, 20f * s, 32f * s, 32f * s, 8f * s);
             DrawText(g, "双", fBrand, Argb(255, 255, 255, 255), new RectF(16f * s, 20f * s, 32f * s, 32f * s), StringAlignmentCenter, StringAlignmentCenter);
             DrawText(g, "小双输入法", fSection, Argb(255, 248, 250, 252), new RectF(56f * s, 18f * s, sideW - 64f * s, 20f * s), StringAlignmentNear, StringAlignmentCenter);
-            DrawText(g, "v1.5.1 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
+            DrawText(g, "v1.6.0 · 设置中心", fSub, Argb(255, 148, 163, 184), new RectF(56f * s, 38f * s, sideW - 64f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
 
             // Sidebar tabs
             float tabY = 84f * s;
@@ -293,7 +294,8 @@ internal sealed unsafe class SettingsWindow : IDisposable
 
             if (_activeTab == 0) DrawSchemesTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
             else if (_activeTab == 1) DrawAppearanceTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
-            else if (_activeTab == 2) DrawLexiconTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub, fStat);
+            else if (_activeTab == 2) DrawStatsTab(g, cx, cy, cw, s, fBrand, fSection, fItemBold, fItem, fSub, fStat);
+            else if (_activeTab == 3) DrawLexiconTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub, fStat);
             else DrawSystemTab(g, cx, cy, cw, s, fSection, fItemBold, fItem, fSub);
         }
         finally
@@ -415,6 +417,62 @@ internal sealed unsafe class SettingsWindow : IDisposable
         DrawText(g, st, font, !enabled ? Argb(110, 148, 163, 184) : (isOn ? Argb(255, 52, 211, 153) : Argb(180, 148, 163, 184)),
             new RectF(x + w - 38f * s, y, 28f * s, h), StringAlignmentFar, StringAlignmentCenter);
         if (enabled) _hits.Add(new SettingsHit(r, action));
+    }
+
+    private void DrawStatsTab(nint g, float x, float y, float w, float s, nint fBrand, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
+    {
+        var st = _host.GetTypingScore();
+        DrawText(g, "打字速度与准确率评分", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
+        y += 32f * s;
+
+        // Hero rating banner card
+        float heroH = 92f * s;
+        FillRoundedRect(g, Argb(255, 27, 36, 56), x, y, w, heroH, 12f * s);
+        DrawRoundedRect(g, Argb(255, 59, 130, 246), 1.2f * s, x, y, w, heroH, 12f * s);
+
+        uint gradeBg = st.Grade switch
+        {
+            "S+" or "S" => Argb(255, 245, 158, 11),
+            "A" => Argb(255, 16, 185, 129),
+            "B" => Argb(255, 59, 130, 246),
+            _ => Argb(255, 71, 85, 105)
+        };
+        float badgeS = 62f * s;
+        FillRoundedRect(g, gradeBg, x + 16f * s, y + 15f * s, badgeS, badgeS, 14f * s);
+        DrawText(g, st.Grade, fStat, Argb(255, 255, 255, 255), new RectF(x + 16f * s, y + 15f * s, badgeS, badgeS), StringAlignmentCenter, StringAlignmentCenter);
+
+        DrawText(g, $"综合评级：{st.GradeTitle}   ({st.OverallScore} / 100 分)", fBrand, Argb(255, 248, 250, 252),
+            new RectF(x + 94f * s, y + 18f * s, w - 110f * s, 26f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, $"实时速度 {st.CurrentCpm} 字/分  ·  准确率 {st.AccuracyPercent:F1}%  ·  首选命中 {st.FirstChoicePercent:F1}%", fNorm, Argb(255, 148, 163, 184),
+            new RectF(x + 94f * s, y + 50f * s, w - 110f * s, 22f * s), StringAlignmentNear, StringAlignmentCenter);
+
+        y += heroH + 16f * s;
+
+        // 2x2 Metric Cards
+        float gap = 12f * s;
+        float cw = (w - gap) / 2f;
+        float ch = 88f * s;
+
+        DrawDetailStatCard(g, x, y, cw, ch, s, $"{st.CurrentCpm} 字/分", "实时打字速度", $"历史最高：{st.PeakCpm} 字/分", Argb(255, 56, 189, 248), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, $"{st.AccuracyPercent:F1}%", "输入准确率", $"累计退格修正：{st.TotalBackspaces:N0} 次", Argb(255, 52, 211, 153), fStat, fBold, fSub);
+        y += ch + gap;
+
+        DrawDetailStatCard(g, x, y, cw, ch, s, $"{st.FirstChoicePercent:F1}%", "首选直接命中率", st.KeysPerChar > 0 ? $"平均码长：{st.KeysPerChar:F2} 键/字" : "平均码长：--", Argb(255, 251, 191, 36), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, $"{st.TotalChars:N0} 字", "累计输入总字数", $"本次会话：{st.SessionChars:N0} 字", Argb(255, 167, 139, 250), fStat, fBold, fSub);
+        y += ch + 18f * s;
+
+        DrawActionButton(g, x, y, 160f * s, 36f * s, s, "重置本次会话统计", false, SettingsAction.ResetTypingStats, fNorm);
+        DrawText(g, "评分规则：速度占 45% + 准确率占 35% + 首选命中率占 20%", fSub, Argb(255, 148, 163, 184),
+            new RectF(x + 172f * s, y, w - 172f * s, 36f * s), StringAlignmentNear, StringAlignmentCenter);
+    }
+
+    private static void DrawDetailStatCard(nint g, float x, float y, float w, float h, float s, string value, string title, string sub, uint accent, nint fStat, nint fBold, nint fSub)
+    {
+        FillRoundedRect(g, Argb(255, 28, 34, 49), x, y, w, h, 11f * s);
+        DrawRoundedRect(g, Argb(255, 48, 60, 86), 1f * s, x, y, w, h, 11f * s);
+        DrawText(g, value, fStat, accent, new RectF(x + 16f * s, y + 10f * s, w - 32f * s, 30f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, title, fBold, Argb(255, 235, 242, 255), new RectF(x + 16f * s, y + 42f * s, w - 32f * s, 18f * s), StringAlignmentNear, StringAlignmentCenter);
+        DrawText(g, sub, fSub, Argb(255, 148, 163, 184), new RectF(x + 16f * s, y + 62f * s, w - 32f * s, 16f * s), StringAlignmentNear, StringAlignmentCenter);
     }
 
     private void DrawLexiconTab(nint g, float x, float y, float w, float s, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
@@ -616,6 +674,7 @@ internal sealed unsafe class SettingsWindow : IDisposable
             case SettingsAction.ToggleFullWidth: _host.ToggleFullWidthFromSettings(); break;
             case SettingsAction.ToggleTraditional: _host.ToggleTraditionalFromSettings(); break;
             case SettingsAction.CheckAppUpdate: _host.CheckAppUpdateFromSettings(); break;
+            case SettingsAction.ResetTypingStats: _host.ResetTypingStatsFromSettings(); break;
         }
         Redraw();
     }

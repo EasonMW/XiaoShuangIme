@@ -75,7 +75,8 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
         bool imeEnabled,
         bool isChineseMode,
         bool showShapeHints,
-        InputMode inputMode)
+        InputMode inputMode,
+        string? liveStatChip)
     {
         var (width, height) = GetPixelSize(scale);
         if (width <= 0 || height <= 0) return;
@@ -106,7 +107,7 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                 GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                 GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
                 GdipGraphicsClear(g, 0x00000000);
-                DrawScene(g, width, height, scale, activeScheme, allSchemes, pressedKeys, clickThrough, liveHighlight, imeEnabled, isChineseMode, showShapeHints, inputMode);
+                DrawScene(g, width, height, scale, activeScheme, allSchemes, pressedKeys, clickThrough, liveHighlight, imeEnabled, isChineseMode, showShapeHints, inputMode, liveStatChip);
             }
             finally
             {
@@ -139,7 +140,7 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
         IReadOnlyList<ShuangpinScheme> allSchemes,
         IReadOnlySet<string> pressedKeys,
         bool clickThrough, bool liveHighlight,
-        bool imeEnabled, bool isChineseMode, bool showShapeHints, InputMode inputMode)
+        bool imeEnabled, bool isChineseMode, bool showShapeHints, InputMode inputMode, string? liveStatChip)
     {
         bool isQuanpinOnly = inputMode == InputMode.QuanpinOnly;
         bool isWubiMode = inputMode is InputMode.Wubi86 or InputMode.WubiAndPinyin;
@@ -270,11 +271,15 @@ internal sealed unsafe class KeyboardRenderer : IDisposable
                         ? $"当前方案：{activeScheme.Name}"
                         : activeScheme.ZeroInitialHint));
 
-            var footerLeft = new RectF(padX, footerY, width - padX * 2 - 205f * s, footerH);
+            string rightFooter = string.IsNullOrEmpty(liveStatChip)
+                ? "Shift 中英 · Ctrl+Alt+P 显隐 · 右键菜单"
+                : liveStatChip;
+            var footerLeft = new RectF(padX, footerY, width - padX * 2 - 235f * s, footerH);
             DrawText(g, zeroHint, fontFooter, Argb(215, 215, 200, 165), footerLeft, StringAlignmentNear, StringAlignmentCenter);
 
-            var footerRight = new RectF(width - padX - 210f * s, footerY, 210f * s, footerH);
-            DrawText(g, "Shift 中英 · Ctrl+Alt+P 显隐 · 右键菜单", fontFooter, Argb(165, 165, 180, 205), footerRight, StringAlignmentFar, StringAlignmentCenter);
+            var footerRight = new RectF(width - padX - 240f * s, footerY, 240f * s, footerH);
+            uint rightColor = string.IsNullOrEmpty(liveStatChip) ? Argb(165, 165, 180, 205) : Argb(240, 52, 211, 153);
+            DrawText(g, rightFooter, fontFooter, rightColor, footerRight, StringAlignmentFar, StringAlignmentCenter);
         }
         finally
         {
