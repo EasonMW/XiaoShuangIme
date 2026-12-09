@@ -30,9 +30,12 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private const uint WM_REFRESH_UI = WM_APP + 2;
     private const uint WM_RUN_UI_WORK = WM_APP + 3;
+    private const uint WM_SYNC_SYSTEM_IME = WM_APP + 4;
     private const nuint TimerAutoHideHud = 101;
     private const nuint TimerDictUpdate = 102;
     private const nuint TimerAppUpdate = 103;
+    private const nuint TimerSystemIme = 104;
+    private const nuint TimerSystemImeSwitch = 105;
     private const uint AutoHideDelayMs = 1800;
     private const uint HourMs = 60 * 60 * 1000;
     private const uint AppUpdateCheckIntervalMs = 24 * HourMs;
@@ -141,6 +144,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     // Track solo Left-Shift tap for CN/EN switching
     private bool _lShiftDownAlone;
+    private SystemImeMode? _systemImeMode;
+    private bool _isSwitchingSystemIme;
     private bool _isUpdatingDict;
     private bool _isCheckingUpdate;
     private bool _showUpdateCheckResult;
@@ -242,12 +247,14 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
         AddTrayIcon();
         RegisterGlobalHotkeys();
-        InstallKeyboardHook();
         _inputTarget = GetInputTarget();
+        SyncSystemImeMode();
+        InstallKeyboardHook();
         _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         _focusHook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, 0, &OnFocusChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         RedrawHud();
         SetTimer(_hudHwnd, TimerDictUpdate, HourMs, 0);
+        SetTimer(_hudHwnd, TimerSystemIme, 250, 0);
         CheckScheduledDictUpdate();
         CheckScheduledAppUpdate();
 
@@ -561,20 +568,60 @@ internal sealed unsafe class ImeHostApp : IDisposable
 
     private void ToggleImeChinese()
     {
-        if (!_config.ImeEnabled)
+        if (_isSwitchingSystemIme) return;
+
+        RefreshInputTarget();
+        nint window = GetExternalInputWindow();
+        var system = SystemImeMode.Read(window != 0 ? window : _systemImeMode?.InputWindow ?? 0);
+        bool chinese = !_config.ImeEnabled || !(system?.IsChinese ?? _engine.IsChineseMode);
+        _config.ImeEnabled = true;
+        if (system is { } current)
         {
-            _config.ImeEnabled = true;
-            _engine.IsChineseMode = true;
+            ApplyChineseMode(current.IsChinese);
+            _isSwitchingSystemIme = true;
+            var ct = _shutdown.Token;
+            _ = Task.Run(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                current.RequestChinese(chinese);
+                PostToUi(() =>
+                {
+                    _isSwitchingSystemIme = false;
+                    SyncSystemImeMode();
+                    SetTimer(_hudHwnd, TimerSystemImeSwitch, 40, 0);
+                });
+            });
         }
         else
         {
-            _engine.IsChineseMode = !_engine.IsChineseMode;
+            ApplyChineseMode(chinese);
         }
-        _engine.Clear();
+
         UpdateTrayTip();
         SaveConfig();
-        RedrawHud();
-        RefreshCandidateWindow();
+        PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+    }
+
+    private void ApplyChineseMode(bool chinese)
+    {
+        if (_engine.IsChineseMode == chinese) return;
+        _engine.IsChineseMode = chinese;
+        _engine.ResetInputContext();
+        _textTransform.ResetQuotes();
+        UpdateTrayTip();
+        PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+    }
+
+    private void SyncSystemImeMode()
+    {
+        RefreshInputTarget();
+        nint window = GetExternalInputWindow();
+        if (window == 0) window = _systemImeMode?.InputWindow ?? 0;
+        if (window == 0) return;
+
+        _systemImeMode = SystemImeMode.Read(window);
+        if (_config.ImeEnabled && _systemImeMode is { } mode)
+            ApplyChineseMode(mode.IsChinese);
     }
 
     private void SyncHudVisibilityForTyping()
@@ -1135,6 +1182,19 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 {
                     CheckScheduledAppUpdate();
                 }
+                else if (wParam == TimerSystemIme)
+                {
+                    SyncSystemImeMode();
+                }
+                else if (wParam == TimerSystemImeSwitch)
+                {
+                    KillTimer(hwnd, TimerSystemImeSwitch);
+                    SyncSystemImeMode();
+                }
+                return 0;
+
+            case WM_SYNC_SYSTEM_IME:
+                SyncSystemImeMode();
                 return 0;
 
             case WM_RUN_UI_WORK:
@@ -1154,6 +1214,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 _shutdown.Cancel();
                 KillTimer(hwnd, TimerDictUpdate);
                 KillTimer(hwnd, TimerAppUpdate);
+                KillTimer(hwnd, TimerSystemIme);
+                KillTimer(hwnd, TimerSystemImeSwitch);
                 RemoveInputFocusHooks();
                 SaveConfig();
                 _lexicon.SaveUserDict(_userDictPath);
@@ -1204,13 +1266,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
                     if (cx >= bounds.X && cx <= bounds.X + bounds.Width &&
                         cy >= bounds.Y && cy <= bounds.Y + bounds.Height)
                     {
-                        string? text = _engine.SelectCandidate(idx);
-                        if (!string.IsNullOrEmpty(text))
-                        {
-                            _stats.RecordCommit(text.Length, isFirstChoice: idx == 0);
-                            _stats.SaveIfDirty(_statsPath);
-                            SendTextToInputTarget(text);
-                        }
+                        var state = _engine.GetViewState();
+                        CommitCandidate(idx, state.PageIndex);
                         RedrawHud();
                         RefreshCandidateWindow();
                         _settingsWindow.RedrawIfVisible();
@@ -1268,7 +1325,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
             if (kb.vkCode == VK_LSHIFT)
             {
                 if (isDown)
-                    _lShiftDownAlone = true;
+                    _lShiftDownAlone = !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) &&
+                        !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN);
                 else if (isUp && _lShiftDownAlone)
                 {
                     _lShiftDownAlone = false;
@@ -1277,10 +1335,15 @@ internal sealed unsafe class ImeHostApp : IDisposable
                         string? raw = _engine.CommitRawEnglish();
                         if (!string.IsNullOrEmpty(raw)) SendTextToInputTarget(raw);
                     }
-                    _engine.IsChineseMode = !_engine.IsChineseMode;
-                    _engine.Clear();
-                    UpdateTrayTip();
-                    PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    if (_systemImeMode is { } mode && mode.Matches(FocusedInputWindow))
+                    {
+                        SetTimer(_hudHwnd, TimerSystemImeSwitch, 40, 0);
+                        PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
+                    }
+                    else
+                    {
+                        ApplyChineseMode(!_engine.IsChineseMode);
+                    }
                 }
                 return CallNextHookEx(_hHook, nCode, wParam, lParam);
             }
@@ -1329,8 +1392,7 @@ internal sealed unsafe class ImeHostApp : IDisposable
                 int idx = (int)(kb.vkCode - '1');
                 if (idx < viewState.Candidates.Count)
                 {
-                    string? committed = _engine.SelectCandidate(idx);
-                    if (!string.IsNullOrEmpty(committed)) SendTextToInputTarget(committed);
+                    CommitCandidate(idx, viewState.PageIndex);
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 }
@@ -1347,13 +1409,8 @@ internal sealed unsafe class ImeHostApp : IDisposable
             if (kb.vkCode >= '1' && kb.vkCode <= '9' && !shiftDown)
             {
                 int idx = (int)(kb.vkCode - '1');
-                if (_engine.SelectCandidate(idx) is { Length: > 0 } committed)
-                {
-                    _stats.RecordCommit(committed.Length, isFirstChoice: idx == 0);
-                    _stats.SaveIfDirty(_statsPath);
-                    SendTextToInputTarget(committed);
+                if (CommitCandidate(idx, viewState.PageIndex))
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
-                }
                 return 1;
             }
 
@@ -1361,13 +1418,10 @@ internal sealed unsafe class ImeHostApp : IDisposable
             {
                 case VK_SPACE:
                 {
-                    string? committed = _engine.CommitHighlighted() ?? _engine.CommitRawEnglish();
-                    if (!string.IsNullOrEmpty(committed))
-                    {
-                        _stats.RecordCommit(committed.Length, isFirstChoice: true);
-                        _stats.SaveIfDirty(_statsPath);
-                        SendTextToInputTarget(committed);
-                    }
+                    if (viewState.Candidates.Count > 0)
+                        CommitCandidate(viewState.HighlightIndex, viewState.PageIndex);
+                    else if (_engine.CommitRawEnglish() is { Length: > 0 } raw)
+                        SendTextToInputTarget(raw);
                     PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
                     return 1;
                 }
@@ -1453,14 +1507,38 @@ internal sealed unsafe class ImeHostApp : IDisposable
         _lShiftDownAlone = false;
         _engine.ResetInputContext();
         _textTransform.ResetQuotes();
+        PostMessageW(_hudHwnd, WM_SYNC_SYSTEM_IME, 0, 0);
         PostMessageW(_hudHwnd, WM_REFRESH_UI, 0, 0);
         return true;
     }
 
-    private void SendTextToInputTarget(string text)
+    private nint FocusedInputWindow => _inputTarget.Focus != 0 ? _inputTarget.Focus : _inputTarget.Foreground;
+
+    private nint GetExternalInputWindow()
     {
-        if (!RefreshInputTarget() && _inputTarget.Foreground != 0)
-            SendUnicodeText(text);
+        nint window = FocusedInputWindow;
+        if (window == 0 || GetWindowThreadProcessId(window, out uint processId) == 0 ||
+            processId == Environment.ProcessId)
+            return 0;
+
+        char* buffer = stackalloc char[64];
+        int length = GetClassNameW(_inputTarget.Foreground, buffer, 64);
+        var windowClass = new ReadOnlySpan<char>(buffer, length);
+        return windowClass is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "NotifyIconOverflowWindow" ? 0 : window;
+    }
+
+    private bool SendTextToInputTarget(string text) =>
+        !RefreshInputTarget() && _inputTarget.Foreground != 0 && SendUnicodeText(text);
+
+    private bool CommitCandidate(int index, int pageIndex)
+    {
+        if (_engine.SelectCandidate(index) is not { Length: > 0 } text) return false;
+        if (SendTextToInputTarget(text))
+        {
+            _stats.RecordCommit(text.Length, isFirstChoice: pageIndex == 0 && index == 0);
+            _stats.SaveIfDirty(_statsPath);
+        }
+        return true;
     }
 
     private void RemoveInputFocusHooks()

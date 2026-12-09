@@ -353,6 +353,33 @@ if (Directory.Exists(dictsDir))
         bigEng.SelectCandidate(0) is not null, "只允许选择当前页的候选");
 }
 
+long typingTime = 0;
+var idleTracker = new ShuangpinIme.Core.Stats.TypingStatsTracker(() => typingTime);
+for (int key = 0; key < 4; key++)
+{
+    idleTracker.RecordKeystroke();
+    typingTime += 1_000;
+}
+idleTracker.RecordCommit(4, isFirstChoice: true);
+var beforePause = idleTracker.GetSummary();
+typingTime += 2_000;
+bool shortPauseStable = idleTracker.GetSummary() == beforePause;
+typingTime += 90_000;
+Assert(shortPauseStable && idleTracker.GetSummary() == beforePause && beforePause.CurrentCpm == 60,
+    "空闲时重绘不会改变字速、评分或历史最高值");
+
+idleTracker.RecordKeystroke();
+typingTime += 1_000;
+idleTracker.RecordCommit(2, isFirstChoice: false);
+var afterPause = idleTracker.GetSummary();
+Assert(afterPause.CurrentCpm == 72 && afterPause.FirstChoicePercent == 50,
+    "恢复打字后按实际输入时间和候选位置计算评分");
+
+idleTracker.ResetSession();
+var emptySession = idleTracker.GetSummary();
+Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySession.TotalChars == 6 &&
+    emptySession.PeakCpm == afterPause.PeakCpm, "重置会话后等待打字，保留累计字数和历史最高字速");
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

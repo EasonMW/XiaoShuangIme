@@ -503,6 +503,9 @@ internal static unsafe partial class Win32
     public static partial nint GetForegroundWindow();
 
     [LibraryImport("user32.dll")]
+    public static partial int GetClassNameW(nint hwnd, char* className, int maxCount);
+
+    [LibraryImport("user32.dll")]
     public static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
     [LibraryImport("user32.dll")]
@@ -667,9 +670,9 @@ internal static unsafe partial class Win32
     public static bool IsKeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
     public static bool IsCapsLockOn() => (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
 
-    public static void SendUnicodeText(string text)
+    public static bool SendUnicodeText(string text)
     {
-        if (string.IsNullOrEmpty(text)) return;
+        if (string.IsNullOrEmpty(text)) return false;
         int count = text.Length * 2;
         var inputs = stackalloc INPUT[count];
         for (int i = 0; i < text.Length; i++)
@@ -692,6 +695,6 @@ internal static unsafe partial class Win32
                 }
             };
         }
-        SendInput((uint)count, inputs, sizeof(INPUT));
+        return SendInput((uint)count, inputs, sizeof(INPUT)) == (uint)count;
     }
 }

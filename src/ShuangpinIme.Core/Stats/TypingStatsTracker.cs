@@ -48,9 +48,14 @@ public partial class StatsJsonContext : JsonSerializerContext
 /// </summary>
 public sealed class TypingStatsTracker
 {
-    private readonly Queue<(long TimestampMs, int Chars)> _recentCommits = new();
-    private long _lastActivityMs;
+    private const long PauseThresholdMs = 5_000;
+    private const long SpeedWindowMs = 60_000;
+    private readonly Func<long> _getTimestampMs;
+    private readonly Queue<(long ActiveMs, int Chars)> _recentCommits = new();
+    private long? _lastActivityMs;
     private long _activeTypingMs;
+    private int _recentChars;
+    private int _currentCpm;
 
     private int _sessionChars;
     private int _sessionKeystrokes;
@@ -61,18 +66,20 @@ public sealed class TypingStatsTracker
     private TypingStatsSnapshot _persisted = new();
     private int _unsavedEvents;
 
+    public TypingStatsTracker() : this(() => Environment.TickCount64) { }
+
+    internal TypingStatsTracker(Func<long> getTimestampMs) => _getTimestampMs = getTimestampMs;
+
     public void RecordKeystroke()
     {
-        long now = Environment.TickCount64;
-        AccumulateActiveTime(now);
+        AccumulateActiveTime();
         _sessionKeystrokes++;
         _persisted.TotalKeystrokes++;
     }
 
     public void RecordBackspace()
     {
-        long now = Environment.TickCount64;
-        AccumulateActiveTime(now);
+        AccumulateActiveTime();
         _sessionBackspaces++;
         _persisted.TotalBackspaces++;
     }
@@ -80,8 +87,7 @@ public sealed class TypingStatsTracker
     public void RecordCommit(int charCount, bool isFirstChoice)
     {
         if (charCount <= 0) return;
-        long now = Environment.TickCount64;
-        AccumulateActiveTime(now);
+        AccumulateActiveTime();
 
         _sessionChars += charCount;
         _sessionCommits++;
@@ -91,12 +97,15 @@ public sealed class TypingStatsTracker
         _persisted.TotalCommits++;
         if (isFirstChoice) _persisted.FirstChoiceCommits++;
 
-        _recentCommits.Enqueue((now, charCount));
-        PruneOldCommits(now);
+        _recentCommits.Enqueue((_activeTypingMs, charCount));
+        _recentChars += charCount;
+        while (_recentCommits.TryPeek(out var oldest) && _activeTypingMs - oldest.ActiveMs > SpeedWindowMs)
+            _recentChars -= _recentCommits.Dequeue().Chars;
 
-        int cpm = ComputeCurrentCpm(now);
-        if (cpm > _persisted.PeakCpm && _sessionChars >= 4)
-            _persisted.PeakCpm = cpm;
+        long spanMs = Math.Clamp(_activeTypingMs, 3_000, SpeedWindowMs);
+        _currentCpm = (int)Math.Min(300, Math.Round(_recentChars * 60_000.0 / spanMs));
+        if (_currentCpm > _persisted.PeakCpm && _sessionChars >= 4)
+            _persisted.PeakCpm = _currentCpm;
 
         _unsavedEvents++;
     }
@@ -104,8 +113,10 @@ public sealed class TypingStatsTracker
     public void ResetSession()
     {
         _recentCommits.Clear();
-        _lastActivityMs = 0;
+        _lastActivityMs = null;
         _activeTypingMs = 0;
+        _recentChars = 0;
+        _currentCpm = 0;
         _sessionChars = 0;
         _sessionKeystrokes = 0;
         _sessionBackspaces = 0;
@@ -115,30 +126,14 @@ public sealed class TypingStatsTracker
 
     public TypingScoreSummary GetSummary()
     {
-        long now = Environment.TickCount64;
-        PruneOldCommits(now);
-
-        int cpm = ComputeCurrentCpm(now);
-        if (cpm > _persisted.PeakCpm && _sessionChars >= 4)
-            _persisted.PeakCpm = cpm;
-
-        // Accuracy: penalize backspaces relative to total typing keystrokes
-        long ks = _sessionKeystrokes > 0 ? _sessionKeystrokes : _persisted.TotalKeystrokes;
-        long bs = _sessionKeystrokes > 0 ? _sessionBackspaces : _persisted.TotalBackspaces;
-        double accuracy = ks > 0
-            ? Math.Clamp(100.0 * (1.0 - (double)bs / Math.Max(1.0, ks + bs)), 0.0, 100.0)
-            : 100.0;
-
-        long commits = _sessionCommits > 0 ? _sessionCommits : _persisted.TotalCommits;
-        long firsts = _sessionCommits > 0 ? _sessionFirstChoice : _persisted.FirstChoiceCommits;
-        double firstRate = commits > 0 ? Math.Clamp(100.0 * firsts / commits, 0.0, 100.0) : 100.0;
-
-        long chars = _sessionChars > 0 ? _sessionChars : _persisted.TotalChars;
-        double kpc = chars > 0 ? Math.Clamp((double)ks / chars, 1.0, 9.9) : 0.0;
+        long keystrokes = (long)_sessionKeystrokes + _sessionBackspaces;
+        double accuracy = keystrokes > 0 ? 100.0 * _sessionKeystrokes / keystrokes : 0.0;
+        double firstRate = _sessionCommits > 0 ? 100.0 * _sessionFirstChoice / _sessionCommits : 0.0;
+        double kpc = _sessionChars > 0 ? (double)_sessionKeystrokes / _sessionChars : 0.0;
 
         // Weighted 0..100 score: 45% speed (100 CPM = full), 35% accuracy, 20% first-choice rate
-        double speedScore = Math.Min(100.0, cpm / 100.0 * 100.0);
-        int overall = chars == 0
+        double speedScore = Math.Min(100, _currentCpm);
+        int overall = _sessionChars == 0
             ? 0
             : (int)Math.Round(speedScore * 0.45 + accuracy * 0.35 + firstRate * 0.20);
 
@@ -153,7 +148,7 @@ public sealed class TypingStatsTracker
         };
 
         return new TypingScoreSummary(
-            cpm,
+            _currentCpm,
             _persisted.PeakCpm,
             Math.Round(accuracy, 1),
             Math.Round(firstRate, 1),
@@ -166,43 +161,16 @@ public sealed class TypingStatsTracker
             title);
     }
 
-    private void AccumulateActiveTime(long now)
+    private void AccumulateActiveTime()
     {
-        if (_lastActivityMs > 0)
+        long now = _getTimestampMs();
+        if (_lastActivityMs is long last)
         {
-            long delta = now - _lastActivityMs;
-            if (delta > 0 && delta < 5000)
+            long delta = now - last;
+            if (delta > 0 && delta < PauseThresholdMs)
                 _activeTypingMs += delta;
         }
         _lastActivityMs = now;
-    }
-
-    private void PruneOldCommits(long now)
-    {
-        while (_recentCommits.Count > 0 && now - _recentCommits.Peek().TimestampMs > 60_000)
-            _recentCommits.Dequeue();
-    }
-
-    private int ComputeCurrentCpm(long now)
-    {
-        if (_recentCommits.Count == 0)
-        {
-            if (_sessionChars > 0 && _activeTypingMs >= 1000)
-                return (int)Math.Round(_sessionChars / (_activeTypingMs / 60000.0));
-            return 0;
-        }
-
-        int recentChars = 0;
-        long oldest = long.MaxValue;
-        foreach (var (ts, ch) in _recentCommits)
-        {
-            recentChars += ch;
-            if (ts < oldest) oldest = ts;
-        }
-
-        // Use elapsed window (minimum 3 seconds to avoid huge spikes on first word)
-        double spanMs = Math.Max(3000.0, Math.Min(60_000.0, now - oldest + 1200.0));
-        return (int)Math.Min(300, Math.Round(recentChars / (spanMs / 60000.0)));
     }
 
     public void Load(string path)

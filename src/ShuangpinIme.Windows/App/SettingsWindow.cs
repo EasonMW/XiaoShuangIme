@@ -458,6 +458,10 @@ internal sealed unsafe class SettingsWindow : IDisposable
     private void DrawStatsTab(nint g, float x, float y, float w, float s, nint fBrand, nint fSec, nint fBold, nint fNorm, nint fSub, nint fStat)
     {
         var st = _host.GetTypingScore();
+        bool hasSample = st.SessionChars > 0;
+        string speed = hasSample ? $"{st.CurrentCpm} 字/分" : "—";
+        string accuracy = hasSample ? $"{st.AccuracyPercent:F1}%" : "—";
+        string firstChoice = hasSample ? $"{st.FirstChoicePercent:F1}%" : "—";
         DrawText(g, "打字速度与准确率评分", fSec, Argb(255, 240, 246, 255), new RectF(x, y, w, 24f * s), StringAlignmentNear, StringAlignmentCenter);
         y += 32f * s;
 
@@ -477,9 +481,10 @@ internal sealed unsafe class SettingsWindow : IDisposable
         FillRoundedRect(g, gradeBg, x + 16f * s, y + 15f * s, badgeS, badgeS, 14f * s);
         DrawText(g, st.Grade, fStat, Argb(255, 255, 255, 255), new RectF(x + 16f * s, y + 15f * s, badgeS, badgeS), StringAlignmentCenter, StringAlignmentCenter);
 
-        DrawText(g, $"综合评级：{st.GradeTitle}   ({st.OverallScore} / 100 分)", fBrand, Argb(255, 248, 250, 252),
+        string rating = hasSample ? $"综合评级：{st.GradeTitle}   ({st.OverallScore} / 100 分)" : "等待提交候选";
+        DrawText(g, rating, fBrand, Argb(255, 248, 250, 252),
             new RectF(x + 94f * s, y + 18f * s, w - 110f * s, 26f * s), StringAlignmentNear, StringAlignmentCenter);
-        DrawText(g, $"实时速度 {st.CurrentCpm} 字/分  ·  准确率 {st.AccuracyPercent:F1}%  ·  首选命中 {st.FirstChoicePercent:F1}%", fNorm, Argb(255, 148, 163, 184),
+        DrawText(g, $"近期速度 {speed}  ·  准确率 {accuracy}  ·  首选命中 {firstChoice}", fNorm, Argb(255, 148, 163, 184),
             new RectF(x + 94f * s, y + 50f * s, w - 110f * s, 22f * s), StringAlignmentNear, StringAlignmentCenter);
 
         y += heroH + 16f * s;
@@ -489,11 +494,11 @@ internal sealed unsafe class SettingsWindow : IDisposable
         float cw = (w - gap) / 2f;
         float ch = 88f * s;
 
-        DrawDetailStatCard(g, x, y, cw, ch, s, $"{st.CurrentCpm} 字/分", "实时打字速度", $"历史最高：{st.PeakCpm} 字/分", Argb(255, 56, 189, 248), fStat, fBold, fSub);
-        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, $"{st.AccuracyPercent:F1}%", "输入准确率", $"累计退格修正：{st.TotalBackspaces:N0} 次", Argb(255, 52, 211, 153), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x, y, cw, ch, s, speed, "近期打字速度", $"历史最高：{st.PeakCpm} 字/分", Argb(255, 56, 189, 248), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, accuracy, "输入准确率", $"累计退格修正：{st.TotalBackspaces:N0} 次", Argb(255, 52, 211, 153), fStat, fBold, fSub);
         y += ch + gap;
 
-        DrawDetailStatCard(g, x, y, cw, ch, s, $"{st.FirstChoicePercent:F1}%", "首选直接命中率", st.KeysPerChar > 0 ? $"平均码长：{st.KeysPerChar:F2} 键/字" : "平均码长：--", Argb(255, 251, 191, 36), fStat, fBold, fSub);
+        DrawDetailStatCard(g, x, y, cw, ch, s, firstChoice, "首选直接命中率", hasSample ? $"平均码长：{st.KeysPerChar:F2} 键/字" : "平均码长：—", Argb(255, 251, 191, 36), fStat, fBold, fSub);
         DrawDetailStatCard(g, x + cw + gap, y, cw, ch, s, $"{st.TotalChars:N0} 字", "累计输入总字数", $"本次会话：{st.SessionChars:N0} 字", Argb(255, 167, 139, 250), fStat, fBold, fSub);
         y += ch + 18f * s;
 
