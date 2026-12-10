@@ -683,26 +683,32 @@ public sealed class ImeEngine
                 }
                 else if (span <= 4)
                 {
-                    // Multi-token span containing initials or trailing partial (e.g. "z m" -> 怎么, "tian q" -> 天气, "z m yang" -> 怎么样)
-                    if (span == 2 && PinyinTable.ValidSyllables.Contains(syllables[i]))
+                    // Check whether all preceding tokens (0 .. span-2) are complete valid syllables
+                    bool allPrefixFull = true;
+                    for (int k = 0; k < span - 1; k++)
                     {
-                        // Full + partial prefix (e.g. "tian q" -> 天气)
-                        string pref = $"{syllables[i]} {syllables[i + 1]}";
-                        topMatches = Lexicon.LookupPrefix(pref, 80)
-                            .Where(x => x.Entry.Text.Length == 2)
+                        if (!PinyinTable.ValidSyllables.Contains(syllables[i + k]))
+                        {
+                            allPrefixFull = false;
+                            break;
+                        }
+                    }
+
+                    if (allPrefixFull)
+                    {
+                        // Full syllables + trailing partial (e.g. "tian q" -> 天气, "zhi lei d" -> 之类的, NOT "在伦敦")
+                        topMatches = Lexicon.LookupPrefix(key, 80)
+                            .Where(x => x.Entry.Text.Length == span)
                             .OrderByDescending(x => Lexicon.GetEffectiveScore(x.Entry, x.PinyinKey))
                             .Take(2)
                             .Select(x => x.Entry)
                             .ToList();
+                        if (topMatches.Count == 0) continue;
                         partialPenalty = 4.0;
                     }
                     else
                     {
-                        topMatches = [];
-                    }
-
-                    if (topMatches.Count == 0)
-                    {
+                        // Multi-token jianpin / initial-based span (e.g. "z m" -> 怎么, "z m yang" -> 怎么样)
                         var initChars = new char[span * 2 - 1];
                         for (int k = 0; k < span; k++)
                         {

@@ -345,7 +345,8 @@ public static class SchemeCatalog
 
     public static List<ShuangpinScheme> LoadAll(string schemesDirectory)
     {
-        var list = GetBuiltIns();
+        var builtIns = GetBuiltIns();
+        var list = new List<ShuangpinScheme>(builtIns);
         if (!Directory.Exists(schemesDirectory))
             return list;
 
@@ -355,6 +356,14 @@ public static class SchemeCatalog
             {
                 var scheme = LoadFromFile(file);
                 if (scheme is null) continue;
+                string fileName = Path.GetFileName(file);
+                bool isExampleTemplate = fileName.EndsWith("_example.json", StringComparison.OrdinalIgnoreCase);
+                if (isExampleTemplate && builtIns.Any(b =>
+                        b.Id.Equals(scheme.Id, StringComparison.OrdinalIgnoreCase) ||
+                        b.Name.Equals(scheme.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
                 if (list.Any(s => s.Id.Equals(scheme.Id, StringComparison.OrdinalIgnoreCase)))
                     scheme.Id = $"{scheme.Id}_{Path.GetFileNameWithoutExtension(file)}";
                 list.Add(scheme);

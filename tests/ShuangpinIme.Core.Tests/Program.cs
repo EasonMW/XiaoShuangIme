@@ -412,6 +412,54 @@ Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
     parsedCfg.HudAccentColor == "#DB2777",
     "自定义主题、颜色与缩放配置完整持久化");
 
+// 15. SchemeCatalog 跳过与内置重名的 *_example.json 模板文件
+{
+    string tmpSchemesDir = Path.Combine(Path.GetTempPath(), $"xs-schemes-test-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tmpSchemesDir);
+    try
+    {
+        SchemeCatalog.ExportTemplate(Path.Combine(tmpSchemesDir, "sogou_example.json"), SchemeCatalog.CreateSogou());
+        var customScheme = SchemeCatalog.CreateXiaohe();
+        customScheme.Id = "my_custom";
+        customScheme.Name = "我的自定义";
+        SchemeCatalog.ExportTemplate(Path.Combine(tmpSchemesDir, "my_custom.json"), customScheme);
+
+        var loaded = SchemeCatalog.LoadAll(tmpSchemesDir);
+        int sogouCount = loaded.Count(s => s.Name == "搜狗双拼");
+        Assert(sogouCount == 1 && loaded.Any(s => s.Id == "my_custom"),
+            "SchemeCatalog.LoadAll 跳过内置重名 *_example.json 且保留自定义方案",
+            $"sogouCount={sogouCount}");
+    }
+    finally
+    {
+        try { Directory.Delete(tmpSchemesDir, recursive: true); } catch { }
+    }
+}
+
+// 16. 全拼半输入不退回纯首字母简拼误出词（如 zhileid 不应出「在伦敦」）
+{
+    string tmpDictDir = Path.Combine(Path.GetTempPath(), $"xs-partial-test-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tmpDictDir);
+    try
+    {
+        File.WriteAllText(Path.Combine(tmpDictDir, "test.dict.yaml"),
+            "---\nname: test\n...\n之类\tzhi lei\t8000\n的\tde\t100000\n在伦敦\tzai lun dun\t500000\n");
+        var partialLex = new LexiconStore();
+        partialLex.LoadDirectory(tmpDictDir, loadWubiImmediately: false);
+        var partialEng = new ImeEngine(partialLex, SchemeCatalog.CreateXiaohe()) { InputMode = InputMode.QuanpinOnly };
+        foreach (char c in "zhileid") partialEng.ProcessChar(c);
+        var partialView = partialEng.GetViewState();
+        string top = partialView.Candidates.FirstOrDefault()?.Text ?? "";
+        Assert(!partialView.Candidates.Any(c => c.Text == "在伦敦") && top == "之类的",
+            "全拼半输入 zhileid 精确前缀匹配而不误出「在伦敦」",
+            $"got top={top}, all={string.Join(",", partialView.Candidates.Select(c => c.Text))}");
+    }
+    finally
+    {
+        try { Directory.Delete(tmpDictDir, recursive: true); } catch { }
+    }
+}
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

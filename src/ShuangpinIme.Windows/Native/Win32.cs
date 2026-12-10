@@ -53,6 +53,7 @@ internal static unsafe partial class Win32
 
     public const int SM_CXSCREEN = 0;
     public const int SM_CYSCREEN = 1;
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const int SM_CXICON = 11;
     public const int SM_CYICON = 12;
     public const int SM_CXSMICON = 49;
@@ -158,6 +159,15 @@ internal static unsafe partial class Win32
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MSG
@@ -348,6 +358,43 @@ internal static unsafe partial class Win32
 
     [LibraryImport("user32.dll")]
     public static partial int GetSystemMetrics(int nIndex);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO lpmi);
+
+    public static RECT GetWorkAreaForPoint(int x, int y)
+    {
+        nint hMon = MonitorFromPoint(new POINT { X = x, Y = y }, MONITOR_DEFAULTTONEAREST);
+        if (hMon != 0)
+        {
+            var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+            if (GetMonitorInfoW(hMon, ref mi))
+                return mi.rcWork;
+        }
+        return new RECT { Left = 0, Top = 0, Right = GetSystemMetrics(SM_CXSCREEN), Bottom = GetSystemMetrics(SM_CYSCREEN) };
+    }
+
+    public static RECT GetWorkAreaForWindow(nint hwnd)
+    {
+        if (hwnd != 0)
+        {
+            nint hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (hMon != 0)
+            {
+                var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+                if (GetMonitorInfoW(hMon, ref mi))
+                    return mi.rcWork;
+            }
+        }
+        return new RECT { Left = 0, Top = 0, Right = GetSystemMetrics(SM_CXSCREEN), Bottom = GetSystemMetrics(SM_CYSCREEN) };
+    }
 
     [LibraryImport("user32.dll", SetLastError = true)]
     public static partial ushort RegisterClassExW(WNDCLASSEXW* lpWndClass);
