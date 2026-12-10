@@ -380,6 +380,38 @@ var emptySession = idleTracker.GetSummary();
 Assert(emptySession.Grade == "-" && emptySession.OverallScore == 0 && emptySession.TotalChars == 6 &&
     emptySession.PeakCpm == afterPause.PeakCpm, "重置会话后等待打字，保留累计字数和历史最高字速");
 
+// 14. 外观主题、自定义颜色与缩放配置序列化测试
+var legacyCfg = System.Text.Json.JsonSerializer.Deserialize("{}", CoreJsonContext.Default.AppConfig);
+Assert(legacyCfg is not null && legacyCfg.ThemeMode == ThemeMode.FollowSystem &&
+    legacyCfg.ThemePreset == "default" && legacyCfg.CornerStyle == CornerStyle.Standard &&
+    legacyCfg.CandidateScalePercent == 100 && legacyCfg.CandidateOpacity == 248 &&
+    legacyCfg.CandidateBgColor is null && legacyCfg.HudBgColor is null,
+    "旧版 config.json 默认跟随系统主题与标准外观");
+
+var customCfg = new AppConfig
+{
+    ThemeMode = ThemeMode.Light,
+    ThemePreset = "sakura",
+    CornerStyle = CornerStyle.Rounded,
+    ScalePercent = 125,
+    CandidateScalePercent = 115,
+    CandidateOpacity = 230,
+    CandidateBgColor = "#FFF8FA",
+    CandidateTextColor = "#1E293B",
+    CandidateAccentColor = "#EC4899",
+    HudBgColor = "#F8FAFC",
+    HudKeyColor = "#FFFFFF",
+    HudAccentColor = "#DB2777"
+};
+string customCfgJson = System.Text.Json.JsonSerializer.Serialize(customCfg, CoreJsonContext.Default.AppConfig);
+var parsedCfg = System.Text.Json.JsonSerializer.Deserialize(customCfgJson, CoreJsonContext.Default.AppConfig);
+Assert(parsedCfg is not null && parsedCfg.ThemeMode == ThemeMode.Light &&
+    parsedCfg.ThemePreset == "sakura" && parsedCfg.CornerStyle == CornerStyle.Rounded &&
+    parsedCfg.ScalePercent == 125 && parsedCfg.CandidateScalePercent == 115 &&
+    parsedCfg.CandidateOpacity == 230 && parsedCfg.CandidateBgColor == "#FFF8FA" &&
+    parsedCfg.HudAccentColor == "#DB2777",
+    "自定义主题、颜色与缩放配置完整持久化");
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

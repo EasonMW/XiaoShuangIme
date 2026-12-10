@@ -18,6 +18,20 @@ public enum InputMode
     WubiAndPinyin = 5              // 五笔86 + 拼音混输
 }
 
+public enum ThemeMode
+{
+    FollowSystem = 0, // 跟随 Windows 系统深浅色
+    Dark = 1,         // 深色模式
+    Light = 2         // 浅色模式
+}
+
+public enum CornerStyle
+{
+    Compact = 0,      // 紧凑圆角
+    Standard = 1,     // 标准圆角
+    Rounded = 2       // 柔和圆润
+}
+
 public sealed class KeyMapping
 {
     [JsonPropertyName("initial")]
@@ -216,6 +230,39 @@ public sealed class AppConfig
 
     [JsonPropertyName("traditionalChinese")]
     public bool TraditionalChinese { get; set; } = false;
+
+    [JsonPropertyName("themeMode")]
+    public ThemeMode ThemeMode { get; set; } = ThemeMode.FollowSystem;
+
+    [JsonPropertyName("themePreset")]
+    public string ThemePreset { get; set; } = "default";
+
+    [JsonPropertyName("cornerStyle")]
+    public CornerStyle CornerStyle { get; set; } = CornerStyle.Standard;
+
+    [JsonPropertyName("candidateScalePercent")]
+    public int CandidateScalePercent { get; set; } = 100;
+
+    [JsonPropertyName("candidateOpacity")]
+    public byte CandidateOpacity { get; set; } = 248;
+
+    [JsonPropertyName("candidateBgColor")]
+    public string? CandidateBgColor { get; set; }
+
+    [JsonPropertyName("candidateTextColor")]
+    public string? CandidateTextColor { get; set; }
+
+    [JsonPropertyName("candidateAccentColor")]
+    public string? CandidateAccentColor { get; set; }
+
+    [JsonPropertyName("hudBgColor")]
+    public string? HudBgColor { get; set; }
+
+    [JsonPropertyName("hudKeyColor")]
+    public string? HudKeyColor { get; set; }
+
+    [JsonPropertyName("hudAccentColor")]
+    public string? HudAccentColor { get; set; }
 }
 
 public sealed class AppReleaseManifest
